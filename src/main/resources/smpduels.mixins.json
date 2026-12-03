@@ -1,0 +1,31 @@
+{
+  "required": true,
+  "minVersion": "0.8",
+  "package": "io.github.skullyy.smpduels.mixin",
+  "compatibilityLevel": "JAVA_21",
+  "mixins": [
+    "ItemPickupDuelMixin",
+    "ProjectilePickupDuelMixin",
+    "LivingEntityTotemMixin",
+    "ServerPlayerEntityDuelMixin",
+    "ServerPlayNetworkHandlerDuelMixin",
+    "ExplosionArenaMixin",
+    "ItemEntityThrowerAccessor",
+    "ProjectileOwnerAccessor",
+    "PetFollowDuelMixin",
+    "ExplosionKnockbackMixin",
+    "FishingPullMixin",
+    "LightningStrikeMixin",
+    "StatusEffectDuelMixin",
+    "MannequinAccessor",
+    "ConsumeDuelMixin",
+    "FoodHealDuelMixin",
+    "FireSpreadDuelMixin"
+  ],
+  "injectors": {
+    "defaultRequire": 1
+  },
+  "overwrites": {
+    "requireAnnotations": true
+  }
+}

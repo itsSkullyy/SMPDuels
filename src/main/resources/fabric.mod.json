@@ -1,0 +1,22 @@
+{
+  "schemaVersion": 1,
+  "id": "smpduels",
+  "version": "${version}",
+  "name": "SMP Duels",
+  "description": "Server-side duels for Fabric SMPs: arena, wild and kit-map fights, rounds, ranked tiers, team duels and spectating. Players need nothing installed.",
+  "authors": ["Skullyy"],
+  "contact": {},
+  "license": "All-Rights-Reserved",
+  "environment": "server",
+  "entrypoints": {
+    "main": ["io.github.skullyy.smpduels.SmpDuels"]
+  },
+  "mixins": ["smpduels.mixins.json"],
+  "depends": {
+    "fabricloader": ">=${loader_version}",
+    "fabric-language-kotlin": ">=${kotlin_loader_version}",
+    "fabric-api": "*",
+    "fabric-permissions-api-v0": "*",
+    "minecraft": "${minecraft_version}"
+  }
+}
