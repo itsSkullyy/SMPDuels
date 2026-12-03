@@ -135,7 +135,7 @@ object DuelManager {
         KitManager.hasStash(player.uuid) && !duelByPlayer.containsKey(player.uuid) -> "your items from a kit match haven't been given back yet (ask an admin)"
         !ignoreReservation && DuelTeams.isReserved(player.uuid) -> "waiting for a team duel to start"
         // A spectator counts as the game mode they'll go back to (they're sent home before their duel starts).
-        (DuelSpectate.originalMode(player.uuid) ?: player.gameMode) != GameType.SURVIVAL -> "not in Survival mode"
+        (DuelSpectate.originalMode(player.uuid) ?: player.gameMode()) != GameType.SURVIVAL -> "not in Survival mode"
         player.isSleeping -> "sleeping"
         player.isPassenger() -> "riding something"
         combatSecondsLeft(player.uuid) > 0 -> "in combat for ${combatSecondsLeft(player.uuid)} more seconds"
