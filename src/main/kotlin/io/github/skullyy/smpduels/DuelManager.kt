@@ -19,24 +19,24 @@ import io.github.skullyy.smpduels.model.WinCondition
 import io.github.skullyy.smpduels.wild.WildManager
 import io.github.skullyy.smpduels.wild.WildSearch
 import java.util.UUID
-import net.minecraft.component.DataComponentTypes
-import net.minecraft.entity.attribute.EntityAttributeModifier
-import net.minecraft.entity.attribute.EntityAttributes
-import net.minecraft.entity.damage.DamageSource
-import net.minecraft.item.ItemStack
-import net.minecraft.item.Items
-import net.minecraft.registry.Registries
+import net.minecraft.core.component.DataComponents
+import net.minecraft.world.entity.ai.attributes.AttributeModifier
+import net.minecraft.world.entity.ai.attributes.Attributes
+import net.minecraft.world.damagesource.DamageSource
+import net.minecraft.world.item.ItemStack
+import net.minecraft.world.item.Items
+import net.minecraft.core.registries.BuiltInRegistries
 import net.minecraft.server.MinecraftServer
-import net.minecraft.server.network.ServerPlayerEntity
-import net.minecraft.sound.SoundEvents
-import net.minecraft.text.ClickEvent
-import net.minecraft.text.HoverEvent
-import net.minecraft.text.Text
-import net.minecraft.util.Formatting
-import net.minecraft.util.Identifier
-import net.minecraft.util.math.BlockPos
-import net.minecraft.util.math.Vec3d
-import net.minecraft.world.GameMode
+import net.minecraft.server.level.ServerPlayer
+import net.minecraft.sounds.SoundEvents
+import net.minecraft.network.chat.ClickEvent
+import net.minecraft.network.chat.HoverEvent
+import net.minecraft.network.chat.Component
+import net.minecraft.ChatFormatting
+import net.minecraft.resources.Identifier
+import net.minecraft.core.BlockPos
+import net.minecraft.world.phys.Vec3
+import net.minecraft.world.level.GameType
 
 /**
  * Owns every request and running duel. All methods run on the server thread.
@@ -45,7 +45,7 @@ import net.minecraft.world.GameMode
  * no damage) → players returned to where they stood before the duel.
  */
 object DuelManager {
-    private val FREEZE_ID: Identifier = Identifier.of(Duels.MOD_ID, "duel_freeze")
+    private val FREEZE_ID: Identifier = Identifier.fromNamespaceAndPath(Duels.MOD_ID, "duel_freeze")
 
     internal lateinit var server: MinecraftServer
     internal val config get() = Duels.config
@@ -72,7 +72,7 @@ object DuelManager {
     var paused = false
         private set
 
-    internal val now get() = server.ticks
+    internal val now get() = server.tickCount
     internal fun state() = DuelSavedState.get(server)
 
     fun init(server: MinecraftServer) {
@@ -105,7 +105,7 @@ object DuelManager {
     fun isArenaBusy(): Boolean = arenaDuel() != null || arenaLobbyActive() || ArenaManager.isResetting()
     fun arenaDuel(): Duel? = duels.firstOrNull { it.settings.location == DuelLocation.ARENA }
     fun arenaLobbyActive(): Boolean = lobbies.any { it.settings.location == DuelLocation.ARENA }
-    fun player(uuid: UUID): ServerPlayerEntity? = server.playerManager.getPlayer(uuid)
+    fun player(uuid: UUID): ServerPlayer? = server.playerList.getPlayer(uuid)
     fun activeDuels(): List<Duel> = duels
     fun hudOf(duel: Duel): DuelHud? = huds[duel]
     fun inLobby(uuid: UUID): Boolean = lobbyByPlayer.containsKey(uuid)
@@ -123,10 +123,10 @@ object DuelManager {
     }
 
     /** Why [player] can't duel right now ("in combat for 5 more seconds"), or null if they can. */
-    fun ineligibleReasonIgnoringReservation(player: ServerPlayerEntity): String? = ineligibleReason(player, false, ignoreReservation = true)
+    fun ineligibleReasonIgnoringReservation(player: ServerPlayer): String? = ineligibleReason(player, false, ignoreReservation = true)
 
-    fun ineligibleReason(player: ServerPlayerEntity, ignoreQueue: Boolean, ignoreReservation: Boolean = false): String? = when {
-        player.isDead || player.isRemoved -> "not alive"
+    fun ineligibleReason(player: ServerPlayer, ignoreQueue: Boolean, ignoreReservation: Boolean = false): String? = when {
+        player.isDeadOrDying || player.isRemoved -> "not alive"
         duelByPlayer.containsKey(player.uuid) -> "already in a duel"
         lobbyByPlayer.containsKey(player.uuid) -> "setting up another duel"
         !ignoreQueue && DuelQueue.isQueued(player.uuid) -> "waiting in the duel queue"
@@ -135,21 +135,21 @@ object DuelManager {
         KitManager.hasStash(player.uuid) && !duelByPlayer.containsKey(player.uuid) -> "your items from a kit match haven't been given back yet (ask an admin)"
         !ignoreReservation && DuelTeams.isReserved(player.uuid) -> "waiting for a team duel to start"
         // A spectator counts as the game mode they'll go back to (they're sent home before their duel starts).
-        (DuelSpectate.originalMode(player.uuid) ?: player.gameMode) != GameMode.SURVIVAL -> "not in Survival mode"
+        (DuelSpectate.originalMode(player.uuid) ?: player.gameMode) != GameType.SURVIVAL -> "not in Survival mode"
         player.isSleeping -> "sleeping"
-        player.hasVehicle() -> "riding something"
+        player.isPassenger() -> "riding something"
         combatSecondsLeft(player.uuid) > 0 -> "in combat for ${combatSecondsLeft(player.uuid)} more seconds"
         else -> null
     }
 
     /** Returns why [player] can't duel right now, or null if they can. */
-    internal fun eligibilityError(player: ServerPlayerEntity, self: Boolean): String? {
+    internal fun eligibilityError(player: ServerPlayer, self: Boolean): String? {
         val why = ineligibleReason(player, false) ?: return null
         return "${if (self) "You" else player.name.string} can't duel right now: $why."
     }
 
     /** For the queue: why a queued player can't take their turn right now ("Steve is in combat for 5 more seconds"). */
-    fun queueTurnProblem(player: ServerPlayerEntity): String? =
+    fun queueTurnProblem(player: ServerPlayer): String? =
         ineligibleReason(player, true)?.let { "${player.name.string} is $it" }
 
     // Duel lifecycle
@@ -160,21 +160,21 @@ object DuelManager {
      */
     private fun teamSpawns(base: Spot, count: Int): List<Spot> {
         if (count <= 1) return listOf(base)
-        val world = server.getWorld(base.world) ?: return List(count) { base }
+        val world = server.getLevel(base.world) ?: return List(count) { base }
         val yaw = Math.toRadians(base.yaw.toDouble())
         val rx = Math.cos(yaw); val rz = Math.sin(yaw)
         val offsets = listOf(0.0, -1.2, 1.2, -2.4, 2.4)
         return (0 until count).map { i ->
             val o = offsets.getOrElse(i) { 0.0 }
             val pos = base.pos.add(rx * o, 0.0, rz * o)
-            val feet = BlockPos.ofFloored(pos)
+            val feet = BlockPos.containing(pos)
             val free = world.getBlockState(feet).getCollisionShape(world, feet).isEmpty &&
-                world.getBlockState(feet.up()).getCollisionShape(world, feet.up()).isEmpty
+                world.getBlockState(feet.above()).getCollisionShape(world, feet.above()).isEmpty
             if (free) base.copy(pos = pos) else base
         }
     }
 
-    internal fun startDuel(matchup: Matchup, players: List<ServerPlayerEntity>, search: WildSearch?, wagerPairs: List<Pair<UUID, UUID>>,
+    internal fun startDuel(matchup: Matchup, players: List<ServerPlayer>, search: WildSearch?, wagerPairs: List<Pair<UUID, UUID>>,
                           kitSlot: KitMaps.Slot? = null) {
         val settings = matchup.settings
         val arena = state().arena
@@ -190,7 +190,7 @@ object DuelManager {
         val duel = Duel(
             matchup.members.map { m ->
                 val p = byId[m.uuid]!!
-                Participant(m.uuid, p.name.string, Spot.of(p), spawns[m.uuid]!!, p.ip, m.team)
+                Participant(m.uuid, p.name.string, Spot.of(p), spawns[m.uuid]!!, p.ipAddress, m.team)
             },
             settings,
             now,
@@ -200,11 +200,11 @@ object DuelManager {
         // Kit duels: everyone's own items go to disk first, then they get the kit. If anyone's can't be saved, nobody fights.
         val kit = settings.kit
         if (kit != null) {
-            val equipped = ArrayList<ServerPlayerEntity>()
+            val equipped = ArrayList<ServerPlayer>()
             for (p in players) {
                 if (KitManager.equip(p, kit)) { equipped += p; continue }
                 equipped.forEach { KitManager.restore(it) }
-                players.forEach { it.sendMessage(DuelText.error("Duel cancelled: ${p.name.string}'s items couldn't be saved safely, so nobody was given the kit.")) }
+                players.forEach { it.sendSystemMessage(DuelText.error("Duel cancelled: ${p.name.string}'s items couldn't be saved safely, so nobody was given the kit.")) }
                 refundWagers(matchup.uuids)
                 KitMaps.unholdForLobby(kitSlot)
                 KitMaps.release(kitSlot)
@@ -215,7 +215,7 @@ object DuelManager {
         // Own-inventory duels: anything banned goes to /duel spoils for the fight (it never cancels the duel).
         if (kit == null) for (p in players) {
             val moved = DuelBans.confiscate(server, p, settings)
-            if (moved.isNotEmpty()) p.sendMessage(DuelText.info("Banned in this duel, so it's in your /duel spoils for now: ${moved.joinToString(", ")}"))
+            if (moved.isNotEmpty()) p.sendSystemMessage(DuelText.info("Banned in this duel, so it's in your /duel spoils for now: ${moved.joinToString(", ")}"))
         }
 
         // Persist return points BEFORE moving anyone, so a crash at any point after this still sends them home.
@@ -234,31 +234,31 @@ object DuelManager {
 
         for (part in duel.participants) {
             val player = byId[part.uuid] ?: continue
-            player.closeHandledScreen()
+            player.closeContainer()
             teleport(player, part.spawn)
             if (config.healOnStart) heal(player)
             freeze(player, true)
             if (duel.isTeam) {
                 val mates = duel.teammatesOf(part.uuid).joinToString(" & ") { it.name }
-                player.sendMessage(DuelText.prefixed(Text.literal("${settings.teamSize}v${settings.teamSize} team duel: ").formatted(Formatting.GOLD, Formatting.BOLD)
-                    .append(Text.literal("you" + (if (mates.isNotEmpty()) " & $mates" else "")).formatted(Formatting.BLUE))
-                    .append(Text.literal(" vs ").formatted(Formatting.GRAY))
-                    .append(Text.literal(duel.opponentsOf(part.uuid).joinToString(" & ") { it.name }).formatted(Formatting.RED))))
+                player.sendSystemMessage(DuelText.prefixed(Component.literal("${settings.teamSize}v${settings.teamSize} team duel: ").withStyle(ChatFormatting.GOLD, ChatFormatting.BOLD)
+                    .append(Component.literal("you" + (if (mates.isNotEmpty()) " & $mates" else "")).withStyle(ChatFormatting.BLUE))
+                    .append(Component.literal(" vs ").withStyle(ChatFormatting.GRAY))
+                    .append(Component.literal(duel.opponentsOf(part.uuid).joinToString(" & ") { it.name }).withStyle(ChatFormatting.RED))))
             } else {
-                player.sendMessage(DuelText.prefixed(Text.literal("Duel vs ${duel.opponentOf(part.uuid).name}").formatted(Formatting.GOLD, Formatting.BOLD)))
+                player.sendSystemMessage(DuelText.prefixed(Component.literal("Duel vs ${duel.opponentOf(part.uuid).name}").withStyle(ChatFormatting.GOLD, ChatFormatting.BOLD)))
             }
-            player.sendMessage(Text.literal("   " + settings.summary()).formatted(Formatting.GRAY))
-            player.sendMessage(Text.literal("   " + settings.winCondition.explanation).formatted(Formatting.DARK_GRAY))
+            player.sendSystemMessage(Component.literal("   " + settings.summary()).withStyle(ChatFormatting.GRAY))
+            player.sendSystemMessage(Component.literal("   " + settings.winCondition.explanation).withStyle(ChatFormatting.DARK_GRAY))
             when {
-                settings.freeplay -> player.sendMessage(Text.literal("   Freeplay: rounds keep going until one of you leaves with /duel forfeit. " +
-                    "The round score decides the result, and it's never rated.").formatted(Formatting.DARK_GRAY))
-                settings.multiRound -> player.sendMessage(Text.literal("   First to ${settings.roundsToWin} round wins takes the match. Drawn rounds are replayed.").formatted(Formatting.DARK_GRAY))
-                kit != null -> player.sendMessage(Text.literal("   Forfeit with /duel forfeit.").formatted(Formatting.DARK_GRAY))
-                else -> player.sendMessage(Text.literal("   Items you use are gone for real. Forfeit with /duel forfeit.").formatted(Formatting.DARK_GRAY))
+                settings.freeplay -> player.sendSystemMessage(Component.literal("   Freeplay: rounds keep going until one of you leaves with /duel forfeit. " +
+                    "The round score decides the result, and it's never rated.").withStyle(ChatFormatting.DARK_GRAY))
+                settings.multiRound -> player.sendSystemMessage(Component.literal("   First to ${settings.roundsToWin} round wins takes the match. Drawn rounds are replayed.").withStyle(ChatFormatting.DARK_GRAY))
+                kit != null -> player.sendSystemMessage(Component.literal("   Forfeit with /duel forfeit.").withStyle(ChatFormatting.DARK_GRAY))
+                else -> player.sendSystemMessage(Component.literal("   Items you use are gone for real. Forfeit with /duel forfeit.").withStyle(ChatFormatting.DARK_GRAY))
             }
             if (site != null) {
-                player.sendMessage(Text.literal("   Wild duel at ${site.cx}, ${site.cz}: stay inside the border. " +
-                    "Everything here is put back afterwards.").formatted(Formatting.DARK_GRAY))
+                player.sendSystemMessage(Component.literal("   Wild duel at ${site.cx}, ${site.cz}: stay inside the border. " +
+                    "Everything here is put back afterwards.").withStyle(ChatFormatting.DARK_GRAY))
             }
         }
         if (site != null) WildManager.afterTeleport(duel)
@@ -278,11 +278,11 @@ object DuelManager {
         if (!duel.settings.allowSpectators || !config.spectatorsEnabled || !announced(config.broadcastStarts, duel)) return
         val where = if (duel.settings.location == DuelLocation.WILD) "in the wild" else "in the arena"
         val text = DuelText.prefixed(
-            Text.literal("${duel.title()} is starting $where! ").formatted(Formatting.YELLOW).styled {
-                it.withHoverEvent(HoverEvent.ShowText(Text.literal(duel.settings.summary())))
+            Component.literal("${duel.title()} is starting $where! ").withStyle(ChatFormatting.YELLOW).withStyle {
+                it.withHoverEvent(HoverEvent.ShowText(Component.literal(duel.settings.summary())))
             }
-        ).append(DuelText.button("Spectate", Formatting.AQUA, "/duel spectate ${duel.a.name}", "Watch the duel"))
-        server.playerManager.playerList.filter { !duel.has(it.uuid) }.forEach { it.sendMessage(text) }
+        ).append(DuelText.button("Spectate", ChatFormatting.AQUA, "/duel spectate ${duel.a.name}", "Watch the duel"))
+        server.playerList.players.filter { !duel.has(it.uuid) }.forEach { it.sendSystemMessage(text) }
     }
 
     fun tick() {
@@ -336,8 +336,8 @@ object DuelManager {
         if (expired.isEmpty()) return
         requests.removeAll(expired.toSet())
         for (r in expired) {
-            player(r.sender)?.sendMessage(DuelText.info("Your duel request to ${r.targetName} expired."))
-            player(r.target)?.sendMessage(DuelText.info("The duel request from ${r.senderName} expired."))
+            player(r.sender)?.sendSystemMessage(DuelText.info("Your duel request to ${r.targetName} expired."))
+            player(r.target)?.sendSystemMessage(DuelText.info("The duel request from ${r.senderName} expired."))
         }
     }
 
@@ -348,7 +348,7 @@ object DuelManager {
             if (KitMaps.roundReady(duel)) duel.roundResetting = false
             for (part in duel.participants) {
                 val player = player(part.uuid) ?: continue
-                if (player.entityPos.squaredDistanceTo(part.spawn.pos) > 1.0) teleport(player, part.spawn, keepRotation = true)
+                if (player.position().distanceToSqr(part.spawn.pos) > 1.0) teleport(player, part.spawn, keepRotation = true)
             }
             return
         }
@@ -359,16 +359,16 @@ object DuelManager {
         for (part in duel.participants) {
             val player = player(part.uuid) ?: continue
             // Movement is frozen via attributes, but knockback or lag can still shift a player; snap them back.
-            if (player.entityPos.squaredDistanceTo(part.spawn.pos) > 1.0) teleport(player, part.spawn, keepRotation = true)
+            if (player.position().distanceToSqr(part.spawn.pos) > 1.0) teleport(player, part.spawn, keepRotation = true)
 
             if (elapsed % 20 == 0) {
                 val secondsLeft = (total - elapsed + 19) / 20
-                val color = when (secondsLeft) { 1 -> Formatting.RED; 2 -> Formatting.GOLD; 3 -> Formatting.YELLOW; else -> Formatting.GREEN }
+                val color = when (secondsLeft) { 1 -> ChatFormatting.RED; 2 -> ChatFormatting.GOLD; 3 -> ChatFormatting.YELLOW; else -> ChatFormatting.GREEN }
                 val sub = if (duel.settings.multiRound) "${duel.settings.roundsLabel} · Round ${duel.round} · ${roundScore(duel)}"
                     else "vs ${duel.opponentsOf(part.uuid).joinToString(" & ") { it.name }}"
-                DuelText.title(player, Text.literal(secondsLeft.toString()).formatted(color, Formatting.BOLD),
-                    Text.literal(sub).formatted(Formatting.GRAY))
-                DuelText.sound(player, SoundEvents.BLOCK_NOTE_BLOCK_PLING, 0.8f + 0.1f * (5 - secondsLeft.coerceAtMost(5)))
+                DuelText.title(player, Component.literal(secondsLeft.toString()).withStyle(color, ChatFormatting.BOLD),
+                    Component.literal(sub).withStyle(ChatFormatting.GRAY))
+                DuelText.sound(player, SoundEvents.NOTE_BLOCK_PLING, 0.8f + 0.1f * (5 - secondsLeft.coerceAtMost(5)))
             }
         }
     }
@@ -384,13 +384,13 @@ object DuelManager {
             freeze(player, false)
             clearPearls(player)
             // Effects banned in this duel that were already active (e.g. drank Turtle Master before the challenge).
-            if (bans.effects.isNotEmpty()) player.activeStatusEffects.keys.filter(bans::effectBanned).forEach { player.removeStatusEffect(it) }
-            DuelText.title(player, Text.literal("FIGHT!").formatted(Formatting.RED, Formatting.BOLD), fadeIn = 0, stay = 15, fadeOut = 10)
-            DuelText.sound(player, SoundEvents.BLOCK_NOTE_BLOCK_PLING, 2.0f)
+            if (bans.effects.isNotEmpty()) player.activeEffectsMap.keys.filter(bans::effectBanned).forEach { player.removeEffect(it) }
+            DuelText.title(player, Component.literal("FIGHT!").withStyle(ChatFormatting.RED, ChatFormatting.BOLD), fadeIn = 0, stay = 15, fadeOut = 10)
+            DuelText.sound(player, SoundEvents.NOTE_BLOCK_PLING, 2.0f)
         }
         DuelSpectate.spectatorsOf(duel).forEach {
-            DuelText.title(it, Text.literal("FIGHT!").formatted(Formatting.RED, Formatting.BOLD),
-                Text.literal(duel.title()).formatted(Formatting.GRAY), fadeIn = 0, stay = 15, fadeOut = 10)
+            DuelText.title(it, Component.literal("FIGHT!").withStyle(ChatFormatting.RED, ChatFormatting.BOLD),
+                Component.literal(duel.title()).withStyle(ChatFormatting.GRAY), fadeIn = 0, stay = 15, fadeOut = 10)
         }
     }
 
@@ -412,14 +412,14 @@ object DuelManager {
             val clock = if (limit > 0) "⏱ " + DuelText.formatTime(limit - fightTicks) + " left" else "⏱ " + DuelText.formatTime(fightTicks)
             val urgent = limit > 0 && limit - fightTicks <= 30 * 20
             for (part in duel.participants) {
-                player(part.uuid)?.sendMessage(Text.literal(clock).formatted(if (urgent) Formatting.RED else Formatting.GRAY), true)
+                player(part.uuid)?.sendSystemMessage(Component.literal(clock).withStyle(if (urgent) ChatFormatting.RED else ChatFormatting.GRAY), true)
             }
             val watchers = DuelSpectate.spectatorsOf(duel)
             if (watchers.isNotEmpty()) {
-                val bar = Text.literal("👁 ${duel.title()} · ").formatted(Formatting.AQUA)
-                    .append(Text.literal(clock).formatted(if (urgent) Formatting.RED else Formatting.GRAY))
-                    .append(Text.literal(" · /duel leave").formatted(Formatting.DARK_GRAY))
-                watchers.forEach { it.sendMessage(bar, true) }
+                val bar = Component.literal("👁 ${duel.title()} · ").withStyle(ChatFormatting.AQUA)
+                    .append(Component.literal(clock).withStyle(if (urgent) ChatFormatting.RED else ChatFormatting.GRAY))
+                    .append(Component.literal(" · /duel leave").withStyle(ChatFormatting.DARK_GRAY))
+                watchers.forEach { it.sendSystemMessage(bar, true) }
             }
         }
     }
@@ -458,15 +458,15 @@ object DuelManager {
             // whoever leads takes it, else it's a draw.
             if (duel.roundsPlayed >= (s.roundsToWin * 2 - 1) * 2) return endDuel(duel, roundLeader(duel), reason)
         }
-        val headline = winner?.let { Text.literal("${duel.get(it)!!.name} takes round ${duel.round}").formatted(Formatting.GOLD, Formatting.BOLD) }
-            ?: Text.literal("Round ${duel.round} is a draw").formatted(Formatting.GRAY, Formatting.BOLD)
-        val sub = Text.literal(if (winner == null) "Replaying it · ${roundScore(duel)}" else roundScore(duel)).formatted(Formatting.GRAY)
+        val headline = winner?.let { Component.literal("${duel.get(it)!!.name} takes round ${duel.round}").withStyle(ChatFormatting.GOLD, ChatFormatting.BOLD) }
+            ?: Component.literal("Round ${duel.round} is a draw").withStyle(ChatFormatting.GRAY, ChatFormatting.BOLD)
+        val sub = Component.literal(if (winner == null) "Replaying it · ${roundScore(duel)}" else roundScore(duel)).withStyle(ChatFormatting.GRAY)
         for (uuid in viewersOf(duel)) player(uuid)?.let { DuelText.title(it, headline, sub, stay = 40) }
-        tellDuel(duel, DuelText.prefixed(headline.copy().append(Text.literal("  ${roundScore(duel)}").formatted(Formatting.GRAY))))
+        tellDuel(duel, DuelText.prefixed(headline.copy().append(Component.literal("  ${roundScore(duel)}").withStyle(ChatFormatting.GRAY))))
         if (s.freeplay) {
-            val leave = DuelText.prefixed(Text.literal("Freeplay: the next round is coming. ").formatted(Formatting.GRAY))
-                .append(DuelText.button("Leave", Formatting.RED, "/duel forfeit", "End freeplay here; the round score decides the result"))
-            duel.participants.forEach { player(it.uuid)?.sendMessage(leave) }
+            val leave = DuelText.prefixed(Component.literal("Freeplay: the next round is coming. ").withStyle(ChatFormatting.GRAY))
+                .append(DuelText.button("Leave", ChatFormatting.RED, "/duel forfeit", "End freeplay here; the round score decides the result"))
+            duel.participants.forEach { player(it.uuid)?.sendSystemMessage(leave) }
         }
         startNextRound(duel)
     }
@@ -501,14 +501,14 @@ object DuelManager {
             clearPearls(p)
             KitManager.regive(p, kit)
             teleport(p, part.spawn)
-            p.onLanding()
+            p.resetFallDistance()
             freeze(p, true)
         }
         KitMaps.resetForRound(duel)
     }
 
     /** Ender pearls [player] still has in the air are removed, so a late landing can't pull them anywhere. */
-    fun clearPearls(player: ServerPlayerEntity) {
+    fun clearPearls(player: ServerPlayer) {
         player.enderPearls.toList().forEach { it.discard() }
     }
 
@@ -518,12 +518,12 @@ object DuelManager {
             if (part.eliminated) continue
             val p = player(part.uuid) ?: continue
             val moved = DuelBans.confiscate(server, p, duel.settings)
-            if (moved.isNotEmpty()) p.sendMessage(DuelText.info("Banned in this duel, moved to your /duel spoils: ${moved.joinToString(", ")}"))
+            if (moved.isNotEmpty()) p.sendSystemMessage(DuelText.info("Banned in this duel, moved to your /duel spoils: ${moved.joinToString(", ")}"))
         }
     }
 
     /** A banned totem in [player]'s hand mustn't save them (called from the totem mixin). */
-    fun deathProtectorBanned(player: ServerPlayerEntity): Boolean {
+    fun deathProtectorBanned(player: ServerPlayer): Boolean {
         val duel = duelByPlayer[player.uuid] ?: return false
         return DuelBans.deathProtectorBanned(player, duel.settings)
     }
@@ -564,7 +564,7 @@ object DuelManager {
             snapshots[part.uuid] = InventorySnapshot.capture(player, viewers, now, part.pops, part.finalHealth)
             freeze(player, false)
             if (config.healOnEnd) heal(player)
-            if (config.clearEffectsOnEnd) player.clearStatusEffects()
+            if (config.clearEffectsOnEnd) player.removeAllEffects()
         }
 
         val changes = DuelStats.record(server, duel)
@@ -573,28 +573,28 @@ object DuelManager {
             val player = player(part.uuid) ?: continue
             when (winner) {
                 null -> {
-                    DuelText.title(player, Text.literal("DRAW").formatted(Formatting.GRAY, Formatting.BOLD),
-                        Text.literal(reasonText(duel)).formatted(Formatting.GRAY), stay = 50)
-                    DuelText.sound(player, SoundEvents.BLOCK_NOTE_BLOCK_BASS, 1f)
+                    DuelText.title(player, Component.literal("DRAW").withStyle(ChatFormatting.GRAY, ChatFormatting.BOLD),
+                        Component.literal(reasonText(duel)).withStyle(ChatFormatting.GRAY), stay = 50)
+                    DuelText.sound(player, SoundEvents.NOTE_BLOCK_BASS, 1f)
                 }
                 part.uuid -> {
-                    DuelText.title(player, Text.literal("VICTORY").formatted(Formatting.GOLD, Formatting.BOLD),
-                        Text.literal(reasonText(duel)).formatted(Formatting.YELLOW), stay = 50)
+                    DuelText.title(player, Component.literal("VICTORY").withStyle(ChatFormatting.GOLD, ChatFormatting.BOLD),
+                        Component.literal(reasonText(duel)).withStyle(ChatFormatting.YELLOW), stay = 50)
                     DuelText.sound(player, SoundEvents.UI_TOAST_CHALLENGE_COMPLETE, 1f, 0.6f)
                 }
                 else -> {
-                    DuelText.title(player, Text.literal("DEFEAT").formatted(Formatting.RED, Formatting.BOLD),
-                        Text.literal(reasonText(duel)).formatted(Formatting.GRAY), stay = 50)
-                    DuelText.sound(player, SoundEvents.ENTITY_WITHER_DEATH, 1.2f, 0.4f)
+                    DuelText.title(player, Component.literal("DEFEAT").withStyle(ChatFormatting.RED, ChatFormatting.BOLD),
+                        Component.literal(reasonText(duel)).withStyle(ChatFormatting.GRAY), stay = 50)
+                    DuelText.sound(player, SoundEvents.WITHER_DEATH, 1.2f, 0.4f)
                 }
             }
-            buildSummary(duel, part.uuid, changes[part.uuid]).forEach(player::sendMessage)
+            buildSummary(duel, part.uuid, changes[part.uuid]).forEach(player::sendSystemMessage)
         }
         for (watcher in watchers) {
-            val headline = winner?.let { Text.literal("${duel.get(it)!!.name} wins").formatted(Formatting.GOLD, Formatting.BOLD) }
-                ?: Text.literal("DRAW").formatted(Formatting.GRAY, Formatting.BOLD)
-            DuelText.title(watcher, headline, Text.literal(reasonText(duel)).formatted(Formatting.GRAY), stay = 50)
-            buildSummary(duel, watcher.uuid, null).forEach(watcher::sendMessage)
+            val headline = winner?.let { Component.literal("${duel.get(it)!!.name} wins").withStyle(ChatFormatting.GOLD, ChatFormatting.BOLD) }
+                ?: Component.literal("DRAW").withStyle(ChatFormatting.GRAY, ChatFormatting.BOLD)
+            DuelText.title(watcher, headline, Component.literal(reasonText(duel)).withStyle(ChatFormatting.GRAY), stay = 50)
+            buildSummary(duel, watcher.uuid, null).forEach(watcher::sendSystemMessage)
         }
 
         applyStakes(duel)
@@ -606,35 +606,35 @@ object DuelManager {
         if (!DuelStats.counts(duel)) return
         val winner = duel.winner?.let { duel.get(it) }
         val loser = duel.winner?.let { duel.opponentOf(it) }
-        val others = server.playerManager.playerList.filter { !duel.has(it.uuid) }
+        val others = server.playerList.players.filter { !duel.has(it.uuid) }
 
         if (announced(config.broadcastResults, duel)) {
-            val details = Text.literal(duel.settings.summary()).formatted(Formatting.GRAY)
-                .append(Text.literal("\n" + reasonText(duel)).formatted(Formatting.WHITE))
-                .append(Text.literal("\nDuration ${DuelText.formatTime(duel.fightTicks)} · Pops ${duel.a.pops}–${duel.b.pops}" +
-                    " · Hits ${duel.a.hits}–${duel.b.hits}").formatted(Formatting.GRAY))
-                .append(Text.literal("\nClick for ${(winner ?: duel.a).name}'s stats").formatted(Formatting.DARK_GRAY))
+            val details = Component.literal(duel.settings.summary()).withStyle(ChatFormatting.GRAY)
+                .append(Component.literal("\n" + reasonText(duel)).withStyle(ChatFormatting.WHITE))
+                .append(Component.literal("\nDuration ${DuelText.formatTime(duel.fightTicks)} · Pops ${duel.a.pops}–${duel.b.pops}" +
+                    " · Hits ${duel.a.hits}–${duel.b.hits}").withStyle(ChatFormatting.GRAY))
+                .append(Component.literal("\nClick for ${(winner ?: duel.a).name}'s stats").withStyle(ChatFormatting.DARK_GRAY))
             val body = if (winner == null || loser == null) {
-                Text.literal("${duel.a.name} and ${duel.b.name} drew their duel.").formatted(Formatting.YELLOW)
+                Component.literal("${duel.a.name} and ${duel.b.name} drew their duel.").withStyle(ChatFormatting.YELLOW)
             } else {
-                Text.literal(winner.name).formatted(Formatting.GREEN, Formatting.BOLD)
-                    .append(Text.literal(" defeated ").formatted(Formatting.YELLOW))
-                    .append(Text.literal(loser.name).formatted(Formatting.RED))
-                    .append(Text.literal(" in a duel" + (if (winner.finalHealth > 0f) " with ❤ ${DuelText.hearts(winner.finalHealth)} left" else "") + "!").formatted(Formatting.YELLOW))
+                Component.literal(winner.name).withStyle(ChatFormatting.GREEN, ChatFormatting.BOLD)
+                    .append(Component.literal(" defeated ").withStyle(ChatFormatting.YELLOW))
+                    .append(Component.literal(loser.name).withStyle(ChatFormatting.RED))
+                    .append(Component.literal(" in a duel" + (if (winner.finalHealth > 0f) " with ❤ ${DuelText.hearts(winner.finalHealth)} left" else "") + "!").withStyle(ChatFormatting.YELLOW))
                     .apply {
-                        if (duel.settings.stakes == Stakes.LOOT) append(Text.literal(" (Loot)").formatted(Formatting.RED))
-                        if (duel.settings.stakes == Stakes.HARDCORE) append(Text.literal(" (Hardcore)").formatted(Formatting.DARK_RED))
-                        if (duel.settings.wager) append(Text.literal(" (Wager)").formatted(Formatting.GOLD))
+                        if (duel.settings.stakes == Stakes.LOOT) append(Component.literal(" (Loot)").withStyle(ChatFormatting.RED))
+                        if (duel.settings.stakes == Stakes.HARDCORE) append(Component.literal(" (Hardcore)").withStyle(ChatFormatting.DARK_RED))
+                        if (duel.settings.wager) append(Component.literal(" (Wager)").withStyle(ChatFormatting.GOLD))
                     }
             }
-            val text = DuelText.prefixed(body.styled {
+            val text = DuelText.prefixed(body.withStyle {
                 it.withHoverEvent(HoverEvent.ShowText(details))
                     .withClickEvent(ClickEvent.RunCommand("/duel stats ${(winner ?: duel.a).name}"))
             })
-            others.forEach { it.sendMessage(text) }
+            others.forEach { it.sendSystemMessage(text) }
         }
 
-        for (part in duel.participants) DuelStats.tierUpNews(part.name, changes[part.uuid])?.let { server.playerManager.broadcast(it, false) }
+        for (part in duel.participants) DuelStats.tierUpNews(part.name, changes[part.uuid])?.let { server.playerList.broadcastSystemMessage(it, false) }
 
         val every = config.broadcastStreakEvery
         if (every <= 0 || winner == null || loser == null) return
@@ -645,7 +645,7 @@ object DuelManager {
             streak >= every && streak % every == 0 -> "🔥 ${winner.name} is on a $streak-duel win streak!"
             else -> null
         } ?: return
-        server.playerManager.broadcast(DuelText.prefixed(Text.literal(news).formatted(Formatting.GOLD, Formatting.BOLD)), false)
+        server.playerList.broadcastSystemMessage(DuelText.prefixed(Component.literal(news).withStyle(ChatFormatting.GOLD, ChatFormatting.BOLD)), false)
     }
 
     /** Loot and wager payouts. Runs once per duel, after the snapshots (which show what the loser had). */
@@ -661,7 +661,7 @@ object DuelManager {
                 Duels.LOGGER.warn("Loot duel ended but loser {} was not loaded; loot will be taken on their next login", loserId)
             } else {
                 val loot = DuelStakes.collectLoot(loser)
-                loser.sendMessage(DuelText.error("${duel.get(winner)!!.name} took your ${loot.size} stack${if (loot.size == 1) "" else "s"} of loot."))
+                loser.sendSystemMessage(DuelText.error("${duel.get(winner)!!.name} took your ${loot.size} stack${if (loot.size == 1) "" else "s"} of loot."))
                 DuelStakes.deliver(server, winner, loot, "of loot from ${duel.get(loserId)!!.name}")
             }
             if (duel.settings.stakes == Stakes.HARDCORE) {
@@ -704,51 +704,51 @@ object DuelManager {
         }
     }
 
-    private fun buildSummary(duel: Duel, viewer: UUID, change: DuelStats.Change?): List<Text> {
-        val line = Text.literal("━━━━━━━━━━━ Duel over ━━━━━━━━━━━").formatted(Formatting.GOLD)
-        val result: Text = duel.winner?.let { w ->
+    private fun buildSummary(duel: Duel, viewer: UUID, change: DuelStats.Change?): List<Component> {
+        val line = Component.literal("━━━━━━━━━━━ Duel over ━━━━━━━━━━━").withStyle(ChatFormatting.GOLD)
+        val result: Component = duel.winner?.let { w ->
             val win = duel.get(w)!!
             val lose = duel.opponentOf(w)
-            Text.literal(" Winner: ").formatted(Formatting.GRAY)
-                .append(Text.literal(win.name).formatted(Formatting.GREEN, Formatting.BOLD))
-                .append(Text.literal(" (❤ ${DuelText.hearts(win.finalHealth)})").formatted(Formatting.RED))
-                .append(Text.literal("   Loser: ").formatted(Formatting.GRAY))
-                .append(Text.literal(lose.name).formatted(Formatting.RED))
-        } ?: Text.literal(" Draw").formatted(Formatting.GRAY, Formatting.BOLD)
-        val reason = Text.literal(" " + reasonText(duel)).formatted(Formatting.DARK_GRAY)
-        val stats = Text.literal(
+            Component.literal(" Winner: ").withStyle(ChatFormatting.GRAY)
+                .append(Component.literal(win.name).withStyle(ChatFormatting.GREEN, ChatFormatting.BOLD))
+                .append(Component.literal(" (❤ ${DuelText.hearts(win.finalHealth)})").withStyle(ChatFormatting.RED))
+                .append(Component.literal("   Loser: ").withStyle(ChatFormatting.GRAY))
+                .append(Component.literal(lose.name).withStyle(ChatFormatting.RED))
+        } ?: Component.literal(" Draw").withStyle(ChatFormatting.GRAY, ChatFormatting.BOLD)
+        val reason = Component.literal(" " + reasonText(duel)).withStyle(ChatFormatting.DARK_GRAY)
+        val stats = Component.literal(
             " Duration ${DuelText.formatTime(duel.fightTicks)} · Pops ${duel.a.pops}–${duel.b.pops} · Hits ${duel.a.hits}–${duel.b.hits}" +
                 " · Damage ${DuelText.hearts(duel.a.damageDealt)}–${DuelText.hearts(duel.b.damageDealt)} ❤" +
                 "  (${duel.a.name}–${duel.b.name})"
-        ).formatted(Formatting.GRAY)
+        ).withStyle(ChatFormatting.GRAY)
         val me = duel.get(viewer)
-        val bottom = Text.literal("━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━").formatted(Formatting.GOLD)
-        val rounds = duel.settings.roundsLabel?.let { Text.literal(" $it · rounds ${roundScore(duel)}").formatted(Formatting.YELLOW) }
+        val bottom = Component.literal("━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━").withStyle(ChatFormatting.GOLD)
+        val rounds = duel.settings.roundsLabel?.let { Component.literal(" $it · rounds ${roundScore(duel)}").withStyle(ChatFormatting.YELLOW) }
         if (me == null) {
             // A spectator: both inventories.
-            val buttons = Text.literal(" ")
-                .append(DuelText.button("View ${duel.a.name}'s inventory", Formatting.AQUA, "/duel inventory ${duel.a.name}",
+            val buttons = Component.literal(" ")
+                .append(DuelText.button("View ${duel.a.name}'s inventory", ChatFormatting.AQUA, "/duel inventory ${duel.a.name}",
                     "See what ${duel.a.name} had left"))
-                .append(Text.literal("  "))
-                .append(DuelText.button("View ${duel.b.name}'s", Formatting.AQUA, "/duel inventory ${duel.b.name}",
+                .append(Component.literal("  "))
+                .append(DuelText.button("View ${duel.b.name}'s", ChatFormatting.AQUA, "/duel inventory ${duel.b.name}",
                     "See what ${duel.b.name} had left"))
             return listOfNotNull(line, result, reason, rounds, stats, buttons, bottom)
         }
         val opp = duel.opponentOf(viewer)
-        val buttons = Text.literal(" ")
-            .append(DuelText.button("View ${opp.name}'s inventory", Formatting.AQUA, "/duel inventory ${opp.name}", "See what ${opp.name} had left"))
-            .append(Text.literal("  "))
-            .append(DuelText.button("View yours", Formatting.DARK_AQUA, "/duel inventory ${me.name}", "See what you had left"))
+        val buttons = Component.literal(" ")
+            .append(DuelText.button("View ${opp.name}'s inventory", ChatFormatting.AQUA, "/duel inventory ${opp.name}", "See what ${opp.name} had left"))
+            .append(Component.literal("  "))
+            .append(DuelText.button("View yours", ChatFormatting.DARK_AQUA, "/duel inventory ${me.name}", "See what you had left"))
         val lines = listOfNotNull(line, result, reason, rounds, stats).toMutableList()
         if (change != null) {
             DuelStats.summaryLine(change)?.let { lines += it }
             when {
-                change.streak >= 2 -> lines += Text.literal(" ${change.streak} wins in a row 🔥").formatted(Formatting.GOLD)
-                change.brokenStreak >= 2 -> lines += Text.literal(" Your ${change.brokenStreak}-win streak ended").formatted(Formatting.GRAY)
+                change.streak >= 2 -> lines += Component.literal(" ${change.streak} wins in a row 🔥").withStyle(ChatFormatting.GOLD)
+                change.brokenStreak >= 2 -> lines += Component.literal(" Your ${change.brokenStreak}-win streak ended").withStyle(ChatFormatting.GRAY)
             }
         }
         if (duel.settings.stakes == Stakes.HARDCORE && duel.winner != null && duel.winner != viewer) {
-            lines += Text.literal(" ☠ You lost a hardcore duel.").formatted(Formatting.DARK_RED, Formatting.BOLD)
+            lines += Component.literal(" ☠ You lost a hardcore duel.").withStyle(ChatFormatting.DARK_RED, ChatFormatting.BOLD)
         }
         lines += buttons
         lines += bottom
@@ -784,9 +784,9 @@ object DuelManager {
     internal fun viewersOf(duel: Duel): Set<UUID> = duel.participants.map { it.uuid }.toSet() + DuelSpectate.spectatorsOf(duel).map { it.uuid }
 
     /** Tells everyone in (or watching) the duel. */
-    internal fun tellDuel(duel: Duel, text: Text) {
-        duel.participants.forEach { player(it.uuid)?.sendMessage(text) }
-        DuelSpectate.spectatorsOf(duel).forEach { it.sendMessage(text) }
+    internal fun tellDuel(duel: Duel, text: Component) {
+        duel.participants.forEach { player(it.uuid)?.sendSystemMessage(text) }
+        DuelSpectate.spectatorsOf(duel).forEach { it.sendSystemMessage(text) }
     }
 
 
@@ -797,23 +797,23 @@ object DuelManager {
      * Returns true if the death must be cancelled (the player is in a duel).
      */
     /** Kit maps: [player] fell off the map. That counts as a lethal hit; they're put back on their spawn meanwhile. */
-    fun voidOut(player: ServerPlayerEntity) {
+    fun voidOut(player: ServerPlayer) {
         val duel = duelByPlayer[player.uuid] ?: return
         val part = duel.get(player.uuid) ?: return
         teleport(player, part.spawn)
-        player.velocity = Vec3d.ZERO
+        player.deltaMovement = Vec3.ZERO
         player.fallDistance = 0.0
         if (duel.phase != DuelPhase.FIGHTING) return
         duel.pendingLosers += player.uuid
-        tellDuelOrBoth(duel, DuelText.prefixed(Text.literal("☠ ${part.name} fell off the map!").formatted(Formatting.RED)))
+        tellDuelOrBoth(duel, DuelText.prefixed(Component.literal("☠ ${part.name} fell off the map!").withStyle(ChatFormatting.RED)))
     }
 
-    private fun tellDuelOrBoth(duel: Duel, text: Text) {
-        duel.participants.forEach { player(it.uuid)?.sendMessage(text) }
-        DuelSpectate.spectatorsOf(duel).forEach { it.sendMessage(text) }
+    private fun tellDuelOrBoth(duel: Duel, text: Component) {
+        duel.participants.forEach { player(it.uuid)?.sendSystemMessage(text) }
+        DuelSpectate.spectatorsOf(duel).forEach { it.sendSystemMessage(text) }
     }
 
-    fun interceptDeath(player: ServerPlayerEntity, @Suppress("UNUSED_PARAMETER") source: DamageSource): Boolean {
+    fun interceptDeath(player: ServerPlayer, @Suppress("UNUSED_PARAMETER") source: DamageSource): Boolean {
         val duel = duelByPlayer[player.uuid] ?: return false
         player.health = 1f
         if (duel.phase == DuelPhase.FIGHTING) duel.pendingLosers += player.uuid
@@ -836,16 +836,16 @@ object DuelManager {
     }
 
     /** From the eating mixin: team duels count golden apples eaten (kill rewards refund a share). */
-    fun onConsume(player: ServerPlayerEntity, stack: ItemStack) {
+    fun onConsume(player: ServerPlayer, stack: ItemStack) {
         if (stack.isEmpty) return
         val duel = duelByPlayer[player.uuid] ?: return
         if (!duel.isTeam || duel.phase != DuelPhase.FIGHTING) return
-        val id = Registries.ITEM.getId(stack.item).toString()
+        val id = BuiltInRegistries.ITEM.getId(stack.item).toString()
         duel.get(player.uuid)?.eaten?.merge(id, 1, Int::plus)
     }
 
     /** Called from the totem mixin after a totem has saved [player]. */
-    fun onTotemPop(player: ServerPlayerEntity) {
+    fun onTotemPop(player: ServerPlayer) {
         val duel = duelByPlayer[player.uuid] ?: return
         if (duel.phase != DuelPhase.FIGHTING) return
         val part = duel.get(player.uuid) ?: return
@@ -864,11 +864,11 @@ object DuelManager {
             else -> "${part.pops}/${condition.popLimit}"
         }
         val msg = DuelText.prefixed(
-            Text.literal("${part.name} popped a totem! ").formatted(Formatting.YELLOW)
-                .append(Text.literal("($detail)").formatted(if (out) Formatting.RED else Formatting.GRAY))
+            Component.literal("${part.name} popped a totem! ").withStyle(ChatFormatting.YELLOW)
+                .append(Component.literal("($detail)").withStyle(if (out) ChatFormatting.RED else ChatFormatting.GRAY))
         )
-        duel.participants.forEach { player(it.uuid)?.sendMessage(msg) }
-        DuelSpectate.spectatorsOf(duel).forEach { it.sendMessage(msg) }
+        duel.participants.forEach { player(it.uuid)?.sendSystemMessage(msg) }
+        DuelSpectate.spectatorsOf(duel).forEach { it.sendSystemMessage(msg) }
 
         if (out) {
             duel.pendingLosers += player.uuid
@@ -876,45 +876,45 @@ object DuelManager {
         }
     }
 
-    fun countTotems(player: ServerPlayerEntity): Int {
+    fun countTotems(player: ServerPlayer): Int {
         val inv = player.inventory
         var count = 0
-        for (i in 0 until inv.size()) {
-            val stack = inv.getStack(i)
-            if (stack.contains(DataComponentTypes.DEATH_PROTECTION)) count += stack.count
+        for (i in 0 until inv.getContainerSize()) {
+            val stack = inv.getItem(i)
+            if (stack.has(DataComponents.DEATH_PROTECTION)) count += stack.count
             // Totems in a bundle can be taken out mid-fight. Shulker boxes can't be opened in a fight, so they don't count.
-            stack.get(DataComponentTypes.BUNDLE_CONTENTS)?.iterate()?.forEach { if (it.contains(DataComponentTypes.DEATH_PROTECTION)) count += it.count }
+            stack.get(DataComponents.BUNDLE_CONTENTS)?.itemCopyStream()?.toList()?.forEach { if (it.has(DataComponents.DEATH_PROTECTION)) count += it.count }
         }
         return count
     }
 
-    fun openSnapshot(viewer: ServerPlayerEntity, name: String) {
+    fun openSnapshot(viewer: ServerPlayer, name: String) {
         val snap = snapshots.values.firstOrNull { it.ownerName.equals(name, ignoreCase = true) && viewer.uuid in it.viewers }
-            ?: return viewer.sendMessage(DuelText.error("No recent duel inventory for $name. They're kept for ${config.snapshotMinutes} minutes."))
+            ?: return viewer.sendSystemMessage(DuelText.error("No recent duel inventory for $name. They're kept for ${config.snapshotMinutes} minutes."))
         snap.open(viewer)
     }
 
-    fun forfeit(player: ServerPlayerEntity, confirmed: Boolean) {
-        val duel = duelByPlayer[player.uuid] ?: return player.sendMessage(DuelText.error("You're not in a duel."))
+    fun forfeit(player: ServerPlayer, confirmed: Boolean) {
+        val duel = duelByPlayer[player.uuid] ?: return player.sendSystemMessage(DuelText.error("You're not in a duel."))
         if (duel.phase != DuelPhase.ENDING && duel.settings.freeplay) return leaveFreeplay(duel, player.uuid)
         when (duel.phase) {
-            DuelPhase.ENDING -> return player.sendMessage(DuelText.error("This duel is already over."))
+            DuelPhase.ENDING -> return player.sendSystemMessage(DuelText.error("This duel is already over."))
             // Before the first round nothing has happened yet: it's called off. Between rounds it's a real forfeit.
             DuelPhase.COUNTDOWN -> if (duel.round <= 1) {
                 if (!duel.isTeam) DuelStats.recordDodge(server, duel, player.uuid)
                 endDuel(duel, null, EndReason.CANCELLED)
                 return
             }
-            DuelPhase.FIGHTING -> if (duel.get(player.uuid)?.eliminated == true) return player.sendMessage(DuelText.error("You're already out."))
+            DuelPhase.FIGHTING -> if (duel.get(player.uuid)?.eliminated == true) return player.sendSystemMessage(DuelText.error("You're already out."))
         }
         val promptedAt = forfeitPromptAt[player.uuid]
         if (!confirmed || promptedAt == null) {
             forfeitPromptAt[player.uuid] = now
             val warning = if (duel.settings.stakes == Stakes.HARDCORE) "Forfeiting a HARDCORE duel means you ${DuelHardcore.fateForYou()}. "
                 else "Forfeiting counts as a loss. "
-            player.sendMessage(
+            player.sendSystemMessage(
                 DuelText.info(warning)
-                    .append(DuelText.button("Confirm forfeit", Formatting.RED, "/duel forfeit confirm", "Give up this duel"))
+                    .append(DuelText.button("Confirm forfeit", ChatFormatting.RED, "/duel forfeit confirm", "Give up this duel"))
             )
             return
         }
@@ -928,7 +928,7 @@ object DuelManager {
         endDuel(duel, duel.opponentOf(player.uuid).uuid, EndReason.FORFEIT)
     }
 
-    fun adminEnd(target: ServerPlayerEntity): Boolean {
+    fun adminEnd(target: ServerPlayer): Boolean {
         val duel = duelByPlayer[target.uuid] ?: return false
         endDuel(duel, null, EndReason.ADMIN)
         return true
@@ -936,7 +936,7 @@ object DuelManager {
 
     // Connection / server events
 
-    fun onDisconnect(player: ServerPlayerEntity) {
+    fun onDisconnect(player: ServerPlayer) {
         DuelQueue.onDisconnect(player)
         DuelProtection.onDisconnect(player)
         DuelSpectate.onDisconnect(player)
@@ -963,7 +963,7 @@ object DuelManager {
         freeze(player, false)
     }
 
-    fun onJoin(player: ServerPlayerEntity) {
+    fun onJoin(player: ServerPlayer) {
         DuelStakes.notifyOnJoin(player)
         DuelStats.onJoin(player)
         DuelSpectate.onJoin(player)
@@ -974,29 +974,29 @@ object DuelManager {
         if (duelByPlayer.containsKey(player.uuid)) return
         if (state().pendingReturns.containsKey(player.uuid)) {
             returnPlayer(player)
-            player.sendMessage(DuelText.info("Your duel ended while you were away. You've been returned to where you were."))
+            player.sendSystemMessage(DuelText.info("Your duel ended while you were away. You've been returned to where you were."))
         }
         // Lost a hardcore duel by leaving mid-fight: the death happens now.
         DuelHardcore.applyIfPending(player)
     }
 
     /** A Loot duel was lost while this player wasn't loaded: take the loot now and send it to the winner. */
-    private fun collectOwedLoot(player: ServerPlayerEntity) {
+    private fun collectOwedLoot(player: ServerPlayer) {
         val owed = state().takeOwedLoot(player.uuid) ?: return
         val loot = DuelStakes.collectLoot(player)
         DuelStakes.deliver(server, owed.winner, loot, "of loot from ${owed.loserName}")
-        player.sendMessage(DuelText.error("You lost a Loot duel to ${owed.winnerName} while you were away: they took your ${loot.size} stack${if (loot.size == 1) "" else "s"}."))
+        player.sendSystemMessage(DuelText.error("You lost a Loot duel to ${owed.winnerName} while you were away: they took your ${loot.size} stack${if (loot.size == 1) "" else "s"}."))
     }
 
     // Admin: uninstall check
 
     /** `/duel admin uninstall-check`: pause new duels and list everything the mod still holds. */
-    fun uninstallCheck(admin: ServerPlayerEntity) {
+    fun uninstallCheck(admin: ServerPlayer) {
         paused = true
         val st = state()
         fun name(uuid: UUID): String = player(uuid)?.name?.string
             ?: st.stats[uuid]?.name
-            ?: server.apiServices.nameToIdCache().getByUuid(uuid).map { it.name() }.orElse(uuid.toString().take(8))
+            ?: server.services().nameToIdCache().get(uuid).map { it.name() }.orElse(uuid.toString().take(8))
         val lines = ArrayList<Pair<String, Boolean>>() // text, ok
         fun check(label: String, items: Collection<String>) {
             lines += (if (items.isEmpty()) "$label: none" else "$label: ${items.joinToString(", ")}") to items.isEmpty()
@@ -1012,21 +1012,21 @@ object DuelManager {
         check("Arena reset", if (ArenaManager.isResetting() || st.arena.needsReset) listOf("pending") else emptyList())
         check("Wild areas to roll back", WildManager.pendingRollbacks())
 
-        admin.sendMessage(DuelText.prefixed(Text.literal("Uninstall check").formatted(Formatting.GOLD, Formatting.BOLD)))
-        admin.sendMessage(Text.literal("   New duels are paused. ").formatted(Formatting.GRAY)
-            .append(DuelText.button("Resume", Formatting.GREEN, "/duel admin resume", "Allow duels again")))
+        admin.sendSystemMessage(DuelText.prefixed(Component.literal("Uninstall check").withStyle(ChatFormatting.GOLD, ChatFormatting.BOLD)))
+        admin.sendSystemMessage(Component.literal("   New duels are paused. ").withStyle(ChatFormatting.GRAY)
+            .append(DuelText.button("Resume", ChatFormatting.GREEN, "/duel admin resume", "Allow duels again")))
         for ((text, ok) in lines) {
-            admin.sendMessage(Text.literal("   ${if (ok) "✔" else "✖"} $text").formatted(if (ok) Formatting.GREEN else Formatting.RED))
+            admin.sendSystemMessage(Component.literal("   ${if (ok) "✔" else "✖"} $text").withStyle(if (ok) ChatFormatting.GREEN else ChatFormatting.RED))
         }
         val safe = lines.all { it.second }
-        admin.sendMessage(Text.literal(if (safe) "   Safe to uninstall: the mod holds nothing." else
+        admin.sendSystemMessage(Component.literal(if (safe) "   Safe to uninstall: the mod holds nothing." else
             "   Not safe yet: wait for duels and resets to finish, and have the players above log in (and collect spoils). Run this again to re-check.")
-            .formatted(if (safe) Formatting.GREEN else Formatting.YELLOW))
+            .withStyle(if (safe) ChatFormatting.GREEN else ChatFormatting.YELLOW))
     }
 
-    fun resume(admin: ServerPlayerEntity) {
+    fun resume(admin: ServerPlayer) {
         paused = false
-        admin.sendMessage(DuelText.info("Duels are allowed again."))
+        admin.sendSystemMessage(DuelText.info("Duels are allowed again."))
     }
 
     fun onServerStopping() {
@@ -1044,7 +1044,7 @@ object DuelManager {
 
     // Player helpers
 
-    private fun returnPlayer(player: ServerPlayerEntity) {
+    private fun returnPlayer(player: ServerPlayer) {
         val spot = state().pendingReturns[player.uuid] ?: return
         freeze(player, false)
         teleportHome(player, spot)
@@ -1052,40 +1052,40 @@ object DuelManager {
     }
 
     /** Sends a player back to a saved spot (world spawn if that dimension is gone) with a few seconds of immunity. */
-    fun teleportHome(player: ServerPlayerEntity, spot: Spot) {
+    fun teleportHome(player: ServerPlayer, spot: Spot) {
         if (!teleport(player, spot)) {
-            val world = server.overworld
-            val spawn = world.spawnPoint.pos
-            player.teleport(world, spawn.x + 0.5, spawn.y.toDouble(), spawn.z + 0.5, emptySet(), player.yaw, player.pitch, false)
+            val world = server.overworld()
+            val spawn = world.respawnData.pos()
+            player.teleportTo(world, spawn.x + 0.5, spawn.y.toDouble(), spawn.z + 0.5, emptySet(), player.yRot, player.xRot, false)
         }
         immuneUntil[player.uuid] = now + config.returnImmunitySeconds * 20
     }
 
-    private fun teleport(player: ServerPlayerEntity, spot: Spot, keepRotation: Boolean = false): Boolean {
-        val world = server.getWorld(spot.world) ?: return false
-        if (player.hasVehicle()) player.stopRiding()
-        val yaw = if (keepRotation) player.yaw else spot.yaw
-        val pitch = if (keepRotation) player.pitch else spot.pitch
-        player.teleport(world, spot.pos.x, spot.pos.y, spot.pos.z, emptySet(), yaw, pitch, false)
-        player.onLanding()
+    private fun teleport(player: ServerPlayer, spot: Spot, keepRotation: Boolean = false): Boolean {
+        val world = server.getLevel(spot.world) ?: return false
+        if (player.isPassenger()) player.stopRiding()
+        val yaw = if (keepRotation) player.yRot else spot.yaw
+        val pitch = if (keepRotation) player.xRot else spot.pitch
+        player.teleportTo(world, spot.pos.x, spot.pos.y, spot.pos.z, emptySet(), yaw, pitch, false)
+        player.resetFallDistance()
         return true
     }
 
-    internal fun heal(player: ServerPlayerEntity) {
+    internal fun heal(player: ServerPlayer) {
         player.health = player.maxHealth
-        player.hungerManager.foodLevel = 20
-        player.hungerManager.saturationLevel = 5f
-        player.extinguish()
-        player.air = player.maxAir
-        player.onLanding()
+        player.foodData.foodLevel = 20
+        player.foodData.setSaturation(5f)
+        player.clearFire()
+        player.airSupply = player.maxAirSupply
+        player.resetFallDistance()
     }
 
-    internal fun freeze(player: ServerPlayerEntity, frozen: Boolean) {
-        for (attr in listOf(EntityAttributes.MOVEMENT_SPEED, EntityAttributes.JUMP_STRENGTH)) {
-            val inst = player.getAttributeInstance(attr) ?: continue
+    internal fun freeze(player: ServerPlayer, frozen: Boolean) {
+        for (attr in listOf(Attributes.MOVEMENT_SPEED, Attributes.JUMP_STRENGTH)) {
+            val inst = player.getAttribute(attr) ?: continue
             inst.removeModifier(FREEZE_ID)
             if (frozen) {
-                inst.addTemporaryModifier(EntityAttributeModifier(FREEZE_ID, -1.0, EntityAttributeModifier.Operation.ADD_MULTIPLIED_TOTAL))
+                inst.addTransientModifier(AttributeModifier(FREEZE_ID, -1.0, AttributeModifier.Operation.ADD_MULTIPLIED_TOTAL))
             }
         }
     }

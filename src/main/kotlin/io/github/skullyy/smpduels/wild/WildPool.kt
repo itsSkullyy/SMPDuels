@@ -11,9 +11,9 @@ import java.nio.file.Files
 import java.nio.file.Path
 import java.nio.file.StandardCopyOption
 import java.util.UUID
-import net.minecraft.registry.RegistryKey
-import net.minecraft.util.Uuids
-import net.minecraft.world.World
+import net.minecraft.resources.ResourceKey
+import net.minecraft.core.UUIDUtil
+import net.minecraft.world.level.Level
 
 /**
  * A checked wild spot kept for reuse. After a duel the area is rolled back to exactly how it was, so the same spot
@@ -22,7 +22,7 @@ import net.minecraft.world.World
  */
 class WildSiteRecord(
     val id: UUID,
-    val world: RegistryKey<World>,
+    val world: ResourceKey<Level>,
     val cx: Int,
     val cz: Int,
     val half: Int,
@@ -45,8 +45,8 @@ class WildSiteRecord(
 
         val CODEC: Codec<WildSiteRecord> = RecordCodecBuilder.create { i ->
             i.group(
-                Uuids.STRING_CODEC.fieldOf("id").forGetter { it.id },
-                World.CODEC.fieldOf("world").forGetter { it.world },
+                UUIDUtil.STRING_CODEC.fieldOf("id").forGetter { it.id },
+                Level.RESOURCE_KEY_CODEC.fieldOf("world").forGetter { it.world },
                 Codec.INT.fieldOf("cx").forGetter { it.cx },
                 Codec.INT.fieldOf("cz").forGetter { it.cz },
                 Codec.INT.fieldOf("half").forGetter { it.half },

@@ -3,18 +3,25 @@ import org.jetbrains.kotlin.gradle.tasks.KotlinCompile
 
 plugins {
     kotlin("jvm") version "2.4.10"
-    id("fabric-loom") version "1.18.0-alpha.19"
+    id("net.fabricmc.fabric-loom") version "1.19.7"
 }
 
 version = property("mod_version") as String
 group = property("maven_group") as String
 base.archivesName.set(property("archives_base_name") as String)
 
-val javaVersion = 21
+val javaVersion = 25
 
 java {
     toolchain.languageVersion = JavaLanguageVersion.of(javaVersion)
     withSourcesJar()
+}
+
+loom {
+    // Lets the dev and test launchers load this project as the "smpduels" mod (mixins included).
+    mods {
+        register("smpduels") { sourceSet(sourceSets.main.get()) }
+    }
 }
 
 repositories {
@@ -25,20 +32,21 @@ repositories {
 
 dependencies {
     minecraft("com.mojang:minecraft:${property("minecraft_version")}")
-    mappings("net.fabricmc:yarn:${property("yarn_mappings")}:v2")
-    modImplementation("net.fabricmc:fabric-loader:${property("loader_version")}")
-    modImplementation("net.fabricmc:fabric-language-kotlin:${property("kotlin_loader_version")}")
-    modImplementation("net.fabricmc.fabric-api:fabric-api:${property("fabric_version")}")
+    implementation("net.fabricmc:fabric-loader:${property("loader_version")}")
+    implementation("net.fabricmc:fabric-language-kotlin:${property("kotlin_loader_version")}")
+    implementation("net.fabricmc.fabric-api:fabric-api:${property("fabric_version")}")
     // Bundled inside the jar, so servers don't have to install it
-    modImplementation(include("eu.pb4:sgui:${property("sgui_version")}")!!)
+    implementation(include("eu.pb4:sgui:${property("sgui_version")}")!!)
     // Permission nodes (LuckPerms and other permission mods); bundled as well
-    modImplementation(include("me.lucko:fabric-permissions-api:${property("permissions_api_version")}")!!)
+    implementation(include("me.lucko:fabric-permissions-api:${property("permissions_api_version")}")!!)
 
     testImplementation("net.fabricmc:fabric-loader-junit:${property("loader_version")}")
 }
 
 tasks.test {
     useJUnitPlatform()
+    // The mod is server-only, so tests run as a dedicated server (otherwise it isn't loaded and its mixins aren't checked).
+    systemProperty("fabric.side", "SERVER")
 }
 
 tasks.processResources {

@@ -1,15 +1,15 @@
 package io.github.skullyy.smpduels.mixin
 
 import io.github.skullyy.smpduels.DuelProtection
-import net.minecraft.entity.Entity
-import net.minecraft.entity.LightningEntity
-import net.minecraft.entity.LivingEntity
-import net.minecraft.entity.effect.StatusEffectInstance
-import net.minecraft.entity.projectile.FishingBobberEntity
-import net.minecraft.server.network.ServerPlayerEntity
-import net.minecraft.server.world.ServerWorld
-import net.minecraft.world.explosion.ExplosionBehavior
-import net.minecraft.world.explosion.ExplosionImpl
+import net.minecraft.world.entity.Entity
+import net.minecraft.world.entity.LightningBolt
+import net.minecraft.world.entity.LivingEntity
+import net.minecraft.world.effect.MobEffectInstance
+import net.minecraft.world.entity.projectile.FishingHook
+import net.minecraft.server.level.ServerPlayer
+import net.minecraft.server.level.ServerLevel
+import net.minecraft.world.level.ExplosionDamageCalculator
+import net.minecraft.world.level.ServerExplosion
 import org.spongepowered.asm.mixin.Mixin
 import org.spongepowered.asm.mixin.injection.At
 import org.spongepowered.asm.mixin.injection.Inject
@@ -21,30 +21,30 @@ import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable
  * Explosion knockback is applied even when the damage is cancelled (wind charges do no damage at all), so it's
  * zeroed separately for players who may not be harmed by whoever caused the explosion (see [DuelProtection.blocks]).
  */
-@Mixin(ExplosionImpl::class)
+@Mixin(ServerExplosion::class)
 class ExplosionKnockbackMixin {
     @Redirect(
-        method = ["damageEntities"],
-        at = [At(value = "INVOKE", target = "Lnet/minecraft/world/explosion/ExplosionBehavior;getKnockbackModifier(Lnet/minecraft/entity/Entity;)F")],
+        method = ["hurtEntities"],
+        at = [At(value = "INVOKE", target = "Lnet/minecraft/world/level/ExplosionDamageCalculator;getKnockbackMultiplier(Lnet/minecraft/world/entity/Entity;)F")],
     )
-    private fun smpduelsKnockback(behavior: ExplosionBehavior, entity: Entity): Float {
-        val original = behavior.getKnockbackModifier(entity)
-        val victim = entity as? ServerPlayerEntity ?: return original
-        val self = (this as Any) as ExplosionImpl
+    private fun smpduelsKnockback(behavior: ExplosionDamageCalculator, entity: Entity): Float {
+        val original = behavior.getKnockbackMultiplier(entity)
+        val victim = entity as? ServerPlayer ?: return original
+        val self = (this as Any) as ServerExplosion
         val source = self.damageSource
-        val causer = DuelProtection.responsible(source.attacker ?: self.causingEntity)
-            ?: DuelProtection.respawnPointCauser(self.world, self.position, source)
+        val causer = DuelProtection.responsible(source.entity ?: self.indirectSourceEntity)
+            ?: DuelProtection.respawnPointCauser(self.level(), self.center(), source)
         return if (DuelProtection.blocks(victim, causer)) 0f else original
     }
 }
 
 /** Fishing rods can't yank players their owner may not harm. */
-@Mixin(FishingBobberEntity::class)
+@Mixin(FishingHook::class)
 class FishingPullMixin {
-    @Inject(method = ["pullHookedEntity"], at = [At("HEAD")], cancellable = true)
+    @Inject(method = ["pullEntity"], at = [At("HEAD")], cancellable = true)
     private fun smpduelsNoPull(entity: Entity, ci: CallbackInfo) {
-        val victim = entity as? ServerPlayerEntity ?: return
-        val bobber = (this as Any) as FishingBobberEntity
+        val victim = entity as? ServerPlayer ?: return
+        val bobber = (this as Any) as FishingHook
         if (DuelProtection.blocks(victim, DuelProtection.responsible(bobber.owner))) ci.cancel()
     }
 }
@@ -52,10 +52,10 @@ class FishingPullMixin {
 /** Channeling lightning summoned by a player doesn't strike players they may not harm. */
 @Mixin(Entity::class)
 class LightningStrikeMixin {
-    @Inject(method = ["onStruckByLightning"], at = [At("HEAD")], cancellable = true)
-    private fun smpduelsNoLightning(world: ServerWorld, lightning: LightningEntity, ci: CallbackInfo) {
-        val victim = (this as Any) as? ServerPlayerEntity ?: return
-        if (DuelProtection.blocks(victim, lightning.channeler)) ci.cancel()
+    @Inject(method = ["thunderHit"], at = [At("HEAD")], cancellable = true)
+    private fun smpduelsNoLightning(world: ServerLevel, lightning: LightningBolt, ci: CallbackInfo) {
+        val victim = (this as Any) as? ServerPlayer ?: return
+        if (DuelProtection.blocks(victim, lightning.cause)) ci.cancel()
     }
 }
 
@@ -63,11 +63,11 @@ class LightningStrikeMixin {
 @Mixin(LivingEntity::class)
 class StatusEffectDuelMixin {
     @Inject(
-        method = ["addStatusEffect(Lnet/minecraft/entity/effect/StatusEffectInstance;Lnet/minecraft/entity/Entity;)Z"],
+        method = ["addEffect(Lnet/minecraft/world/effect/MobEffectInstance;Lnet/minecraft/world/entity/Entity;)Z"],
         at = [At("HEAD")],
         cancellable = true,
     )
-    private fun smpduelsBlockEffect(effect: StatusEffectInstance, source: Entity?, cir: CallbackInfoReturnable<Boolean>) {
+    private fun smpduelsBlockEffect(effect: MobEffectInstance, source: Entity?, cir: CallbackInfoReturnable<Boolean>) {
         val self = (this as Any) as LivingEntity
         if (DuelProtection.blocksEffect(self, effect, source)) cir.returnValue = false
     }

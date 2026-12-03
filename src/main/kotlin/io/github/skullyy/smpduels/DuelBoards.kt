@@ -9,27 +9,28 @@ import kotlin.math.atan2
 import kotlin.math.cos
 import kotlin.math.sin
 import kotlin.math.sqrt
-import net.minecraft.component.type.ProfileComponent
-import net.minecraft.entity.Entity
-import net.minecraft.entity.EntityType
-import net.minecraft.entity.decoration.DisplayEntity
-import net.minecraft.entity.decoration.MannequinEntity
-import net.minecraft.network.packet.s2c.play.EntitiesDestroyS2CPacket
-import net.minecraft.network.packet.s2c.play.EntityS2CPacket
-import net.minecraft.network.packet.s2c.play.EntitySetHeadYawS2CPacket
-import net.minecraft.network.packet.s2c.play.EntitySpawnS2CPacket
-import net.minecraft.network.packet.s2c.play.EntityTrackerUpdateS2CPacket
+import net.minecraft.world.item.component.ResolvableProfile
+import net.minecraft.world.entity.Entity
+import net.minecraft.world.entity.EntityType
+import net.minecraft.world.entity.EntityTypes
+import net.minecraft.world.entity.Display
+import net.minecraft.world.entity.decoration.Mannequin
+import net.minecraft.network.protocol.game.ClientboundRemoveEntitiesPacket
+import net.minecraft.network.protocol.game.ClientboundMoveEntityPacket
+import net.minecraft.network.protocol.game.ClientboundRotateHeadPacket
+import net.minecraft.network.protocol.game.ClientboundAddEntityPacket
+import net.minecraft.network.protocol.game.ClientboundSetEntityDataPacket
 import net.minecraft.server.MinecraftServer
-import net.minecraft.server.network.ServerPlayerEntity
-import net.minecraft.server.world.ServerWorld
-import net.minecraft.text.ClickEvent
-import net.minecraft.text.HoverEvent
-import net.minecraft.text.MutableText
-import net.minecraft.text.Text
-import net.minecraft.util.Formatting
-import net.minecraft.util.math.AffineTransformation
-import net.minecraft.util.math.MathHelper
-import net.minecraft.util.math.Vec3d
+import net.minecraft.server.level.ServerPlayer
+import net.minecraft.server.level.ServerLevel
+import net.minecraft.network.chat.ClickEvent
+import net.minecraft.network.chat.HoverEvent
+import net.minecraft.network.chat.MutableComponent
+import net.minecraft.network.chat.Component
+import net.minecraft.ChatFormatting
+import com.mojang.math.Transformation
+import net.minecraft.util.Mth
+import net.minecraft.world.phys.Vec3
 import org.joml.Vector3f
 
 /**
@@ -43,24 +44,24 @@ import org.joml.Vector3f
  *  - optionally a podium of three mannequins wearing the top 3 players' skins (#2 left, #1 centre and raised, #3 right),
  *    which turn to look at each player (every player sees them looking at themselves).
  *
- * Text displays draw upward from their position (0.25 blocks per line at scale 1), so the layout is: statues at the
+ * Component displays draw upward from their position (0.25 blocks per line at scale 1), so the layout is: statues at the
  * base, their name tags up to about raise + 2.6, then the "You" line, then the board above it. Every number is
  * adjustable per board with `/duel admin board edit`.
  */
 object DuelBoards {
     private lateinit var server: MinecraftServer
     private val config get() = Duels.config
-    private val now get() = server.ticks
+    private val now get() = server.tickCount
     private fun state() = DuelSavedState.get(server)
 
     /** Mannequin eye height, and where vanilla draws a name tag (entity height + 0.5) plus its own line. */
     private const val EYE = 1.62
     private const val NAME_TAG_TOP = 1.8 + 0.5 + 0.3
 
-    private class Live(val data: BoardData, val world: ServerWorld) {
-        val main = DisplayEntity.TextDisplayEntity(EntityType.TEXT_DISPLAY, world)
-        val mine = DisplayEntity.TextDisplayEntity(EntityType.TEXT_DISPLAY, world)
-        val statues = List(3) { MannequinEntity(EntityType.MANNEQUIN, world) }
+    private class Live(val data: BoardData, val world: ServerLevel) {
+        val main = Display.TextDisplay(EntityTypes.TEXT_DISPLAY, world)
+        val mine = Display.TextDisplay(EntityTypes.TEXT_DISPLAY, world)
+        val statues = List(3) { Mannequin(EntityTypes.MANNEQUIN, world) }
         val viewers = HashSet<UUID>()
         /** Last head rotation sent to each viewer for each statue (yaw, pitch bytes), to only send changes. */
         val lastLook = HashMap<UUID, IntArray>()
@@ -76,9 +77,9 @@ object DuelBoards {
             if (data.height >= 0) data.height - data.youGap
             else if (data.podium) data.raise + NAME_TAG_TOP else 0.5
         fun mainHeight(): Double = if (data.height >= 0) data.height else youHeight() + data.youGap
-        fun mainPos(): Vec3d = base.add(0.0, mainHeight(), 0.0)
-        fun minePos(): Vec3d = base.add(0.0, youHeight(), 0.0)
-        fun statuePos(i: Int): Vec3d {
+        fun mainPos(): Vec3 = base.add(0.0, mainHeight(), 0.0)
+        fun minePos(): Vec3 = base.add(0.0, youHeight(), 0.0)
+        fun statuePos(i: Int): Vec3 {
             // Sideways relative to the direction the admin faced when placing the board.
             val yaw = Math.toRadians(data.yaw.toDouble())
             val rx = cos(yaw); val rz = sin(yaw)
@@ -93,15 +94,15 @@ object DuelBoards {
         init {
             val scale = data.scale.coerceIn(0.25, 4.0).toFloat()
             for (d in listOf(main, mine)) {
-                d.setBillboardMode(DisplayEntity.BillboardMode.CENTER)
+                d.setBillboardConstraints(Display.BillboardConstraints.CENTER)
                 d.setLineWidth(300)
                 d.setViewRange(2.0f)
-                d.setTransformation(AffineTransformation(null, null, Vector3f(scale, scale, scale), null))
+                d.setTransformation(Transformation(null, null, Vector3f(scale, scale, scale), null))
                 if (data.background) {
-                    d.setBackground(0x60000000)
+                    d.setBackgroundColor(0x60000000)
                 } else {
-                    d.setBackground(0)
-                    d.setDisplayFlags(DisplayEntity.TextDisplayEntity.SHADOW_FLAG)
+                    d.setBackgroundColor(0)
+                    d.setFlags(Display.TextDisplay.FLAG_SHADOW)
                 }
             }
             for (s in statues) {
@@ -123,7 +124,7 @@ object DuelBoards {
     }
 
     private fun activate(data: BoardData) {
-        val world = server.getWorld(data.world) ?: return Duels.LOGGER.warn("Duel board {} is in a missing dimension {}", data.id, data.world.value)
+        val world = server.getLevel(data.world) ?: return Duels.LOGGER.warn("Duel board {} is in a missing dimension {}", data.id, data.world.identifier())
         live += Live(data, world)
     }
 
@@ -131,7 +132,7 @@ object DuelBoards {
     fun markDirty() { dirty = true }
 
     /** A player respawned, changed dimension or left: their client dropped the entities, so send them again next time. */
-    fun forget(player: ServerPlayerEntity) = live.forEach { it.viewers.remove(player.uuid); it.lastLook.remove(player.uuid) }
+    fun forget(player: ServerPlayer) = live.forEach { it.viewers.remove(player.uuid); it.lastLook.remove(player.uuid) }
 
     fun tick() {
         if (!this::server.isInitialized || live.isEmpty()) return
@@ -156,25 +157,25 @@ object DuelBoards {
         b.kind = kinds[b.cycleIndex]
     }
 
-    private fun title(b: Live): MutableText =
-        if (b.data.title.isBlank()) Text.literal("⚔ DUEL LEADERBOARD ⚔").formatted(Formatting.GOLD, Formatting.BOLD)
-        else Text.literal(b.data.title.replace('&', '§'))
+    private fun title(b: Live): MutableComponent =
+        if (b.data.title.isBlank()) Component.literal("⚔ DUEL LEADERBOARD ⚔").withStyle(ChatFormatting.GOLD, ChatFormatting.BOLD)
+        else Component.literal(b.data.title.replace('&', '§'))
 
     private fun refresh(b: Live) {
         b.entries = DuelStats.board(server, b.kind)
         val rows = b.data.rows.coerceIn(3, 15)
-        val text = title(b).append(Text.literal("\n" + b.kind.label).formatted(Formatting.AQUA))
+        val text = title(b).append(Component.literal("\n" + b.kind.label).withStyle(ChatFormatting.AQUA))
         if (b.entries.isEmpty()) {
-            text.append(Text.literal("\n\nNobody here yet").formatted(Formatting.GRAY))
+            text.append(Component.literal("\n\nNobody here yet").withStyle(ChatFormatting.GRAY))
         }
         b.entries.take(rows).forEachIndexed { i, e ->
-            val color = when (i) { 0 -> Formatting.GOLD; 1 -> Formatting.WHITE; 2 -> Formatting.RED; else -> Formatting.GRAY }
-            text.append(Text.literal("\n#${i + 1} ").formatted(color, Formatting.BOLD))
-                .append(Text.literal(e.stats.name).formatted(Formatting.WHITE))
-                .append(Text.literal("  ").formatted(Formatting.DARK_GRAY))
+            val color = when (i) { 0 -> ChatFormatting.GOLD; 1 -> ChatFormatting.WHITE; 2 -> ChatFormatting.RED; else -> ChatFormatting.GRAY }
+            text.append(Component.literal("\n#${i + 1} ").withStyle(color, ChatFormatting.BOLD))
+                .append(Component.literal(e.stats.name).withStyle(ChatFormatting.WHITE))
+                .append(Component.literal("  ").withStyle(ChatFormatting.DARK_GRAY))
                 .append(e.value)
         }
-        text.append(Text.literal("\n/duel top for more").formatted(Formatting.DARK_GRAY))
+        text.append(Component.literal("\n/duel top for more").withStyle(ChatFormatting.DARK_GRAY))
         b.main.setText(text)
 
         if (b.data.podium) {
@@ -186,35 +187,35 @@ object DuelBoards {
                 } else {
                     s.isInvisible = false
                     s.isCustomNameVisible = true
-                    (s as Any as MannequinAccessor).smpduelsSetProfile(ProfileComponent.ofDynamic(e.uuid))
-                    s.customName = Text.literal("#${i + 1} ").formatted(Formatting.GOLD, Formatting.BOLD)
-                        .append(Text.literal(e.stats.name).formatted(Formatting.WHITE)).append(Text.literal("  ")).append(e.value)
+                    (s as Any as MannequinAccessor).smpduelsSetProfile(ResolvableProfile.createUnresolved(e.uuid))
+                    s.customName = Component.literal("#${i + 1} ").withStyle(ChatFormatting.GOLD, ChatFormatting.BOLD)
+                        .append(Component.literal(e.stats.name).withStyle(ChatFormatting.WHITE)).append(Component.literal("  ")).append(e.value)
                 }
             }
         }
         for (uuid in b.viewers.toList()) {
-            val p = server.playerManager.getPlayer(uuid) ?: continue
+            val p = server.playerList.getPlayer(uuid) ?: continue
             sendData(p, b.main)
             if (b.data.podium) b.statues.forEach { sendData(p, it) }
             sendMine(p, b)
         }
     }
 
-    private fun mineText(p: ServerPlayerEntity, b: Live): Text {
+    private fun mineText(p: ServerPlayer, b: Live): Component {
         val rank = b.entries.indexOfFirst { it.uuid == p.uuid }
-        return if (rank >= 0) Text.literal("You: #${rank + 1}  ").formatted(Formatting.GREEN).append(b.entries[rank].value)
-        else Text.literal("You: " + DuelStats.notOnBoard(server, b.kind, p.uuid)).formatted(Formatting.GRAY)
+        return if (rank >= 0) Component.literal("You: #${rank + 1}  ").withStyle(ChatFormatting.GREEN).append(b.entries[rank].value)
+        else Component.literal("You: " + DuelStats.notOnBoard(server, b.kind, p.uuid)).withStyle(ChatFormatting.GRAY)
     }
 
     // Statues look at players
 
-    private fun angleByte(deg: Double): Int = MathHelper.floor(deg * 256.0 / 360.0) and 0xFF
+    private fun angleByte(deg: Double): Int = Mth.floor(deg * 256.0 / 360.0) and 0xFF
 
     /** Each viewer sees the statues turn their heads (and bodies, following) toward them. */
     private fun lookAtViewers(b: Live) {
         for (uuid in b.viewers) {
-            val p = server.playerManager.getPlayer(uuid) ?: continue
-            val eye = p.eyePos
+            val p = server.playerList.getPlayer(uuid) ?: continue
+            val eye = p.eyePosition
             val last = b.lastLook.getOrPut(uuid) { IntArray(6) { -1 } }
             b.statues.forEachIndexed { i, s ->
                 val from = b.statuePos(i).add(0.0, EYE, 0.0)
@@ -227,8 +228,8 @@ object DuelBoards {
                 val pt = angleByte(pitch.coerceIn(-60.0, 60.0))
                 if (last[i * 2] == y && last[i * 2 + 1] == pt) return@forEachIndexed
                 last[i * 2] = y; last[i * 2 + 1] = pt
-                p.networkHandler.sendPacket(EntityS2CPacket.Rotate(s.id, y.toByte(), pt.toByte(), true))
-                p.networkHandler.sendPacket(EntitySetHeadYawS2CPacket(s, y.toByte()))
+                p.connection.send(ClientboundMoveEntityPacket.Rot(s.id, y.toByte(), pt.toByte(), true))
+                p.connection.send(ClientboundRotateHeadPacket(s, y.toByte()))
             }
         }
     }
@@ -239,9 +240,9 @@ object DuelBoards {
         val inside = config.boardViewDistance.coerceIn(8, 128).toDouble()
         val outside = inside + 16
         val center = b.minePos()
-        b.viewers.removeIf { uuid -> (server.playerManager.getPlayer(uuid)?.entityWorld !== b.world).also { gone -> if (gone) b.lastLook.remove(uuid) } }
-        for (p in b.world.players) {
-            val d2 = p.entityPos.squaredDistanceTo(center)
+        b.viewers.removeIf { uuid -> (server.playerList.getPlayer(uuid)?.level() !== b.world).also { gone -> if (gone) b.lastLook.remove(uuid) } }
+        for (p in b.world.players()) {
+            val d2 = p.position().distanceToSqr(center)
             if (p.uuid !in b.viewers && d2 <= inside * inside) {
                 b.viewers += p.uuid
                 show(p, b)
@@ -253,23 +254,23 @@ object DuelBoards {
         }
     }
 
-    private fun spawn(p: ServerPlayerEntity, e: Entity, pos: Vec3d, yaw: Float) {
-        e.setPosition(pos.x, pos.y, pos.z)
-        p.networkHandler.sendPacket(EntitySpawnS2CPacket(e.id, e.uuid, pos.x, pos.y, pos.z, 0f, yaw, e.type, 0, Vec3d.ZERO, yaw.toDouble()))
+    private fun spawn(p: ServerPlayer, e: Entity, pos: Vec3, yaw: Float) {
+        e.setPos(pos.x, pos.y, pos.z)
+        p.connection.send(ClientboundAddEntityPacket(e.id, e.uuid, pos.x, pos.y, pos.z, 0f, yaw, e.type, 0, Vec3.ZERO, yaw.toDouble()))
         sendData(p, e)
     }
 
-    private fun sendData(p: ServerPlayerEntity, e: Entity) {
-        e.dataTracker.changedEntries?.let { p.networkHandler.sendPacket(EntityTrackerUpdateS2CPacket(e.id, it)) }
+    private fun sendData(p: ServerPlayer, e: Entity) {
+        e.entityData.nonDefaultValues?.let { p.connection.send(ClientboundSetEntityDataPacket(e.id, it)) }
     }
 
     /** The per-viewer line: set this viewer's text on the shared entity and send its full data to them alone. */
-    private fun sendMine(p: ServerPlayerEntity, b: Live) {
+    private fun sendMine(p: ServerPlayer, b: Live) {
         b.mine.setText(mineText(p, b))
         sendData(p, b.mine)
     }
 
-    private fun show(p: ServerPlayerEntity, b: Live) {
+    private fun show(p: ServerPlayer, b: Live) {
         spawn(p, b.main, b.mainPos(), 0f)
         spawn(p, b.mine, b.minePos(), 0f)
         sendMine(p, b)
@@ -277,12 +278,12 @@ object DuelBoards {
         b.lastLook.remove(p.uuid)
     }
 
-    private fun hide(p: ServerPlayerEntity, b: Live) {
-        p.networkHandler.sendPacket(EntitiesDestroyS2CPacket(*b.all().map { it.id }.toIntArray()))
+    private fun hide(p: ServerPlayer, b: Live) {
+        p.connection.send(ClientboundRemoveEntitiesPacket(*b.all().map { it.id }.toIntArray()))
     }
 
     private fun hideAll(b: Live) {
-        for (uuid in b.viewers) server.playerManager.getPlayer(uuid)?.let { hide(it, b) }
+        for (uuid in b.viewers) server.playerList.getPlayer(uuid)?.let { hide(it, b) }
         b.viewers.clear()
         b.lastLook.clear()
     }
@@ -294,29 +295,29 @@ object DuelBoards {
     val settingNames = listOf("height", "yougap", "spacing", "raise", "scale", "rows", "podium", "look", "background", "title")
 
     /** `/duel admin board place <kind> [rows]`: at the admin's feet; the statues face the way they look. */
-    fun place(admin: ServerPlayerEntity, kindId: String, rows: Int) {
+    fun place(admin: ServerPlayer, kindId: String, rows: Int) {
         val kind = kindId.lowercase()
-        if (kind !in kinds()) return admin.sendMessage(DuelText.error("Unknown board. Use: ${kinds().joinToString()}"))
+        if (kind !in kinds()) return admin.sendSystemMessage(DuelText.error("Unknown board. Use: ${kinds().joinToString()}"))
         val st = state()
         val id = (st.boards.maxOfOrNull { it.id } ?: 0) + 1
-        val data = BoardData(id, admin.entityWorld.registryKey, admin.entityPos, admin.yaw, kind, rows.coerceIn(3, 15), true)
+        val data = BoardData(id, admin.level().dimension(), admin.position(), admin.yRot, kind, rows.coerceIn(3, 15), true)
         st.boards += data
-        st.markDirty()
+        st.setDirty()
         activate(data)
         dirty = true
         lastRefresh = -10_000
-        admin.sendMessage(DuelText.info("Placed leaderboard #$id."))
+        admin.sendSystemMessage(DuelText.info("Placed leaderboard #$id."))
         edit(admin, id)
     }
 
-    private fun nearest(admin: ServerPlayerEntity): BoardData? =
-        state().boards.filter { it.world == admin.entityWorld.registryKey }
-            .minByOrNull { it.pos.squaredDistanceTo(admin.entityPos) }
-            ?.takeIf { it.pos.squaredDistanceTo(admin.entityPos) <= 400.0 }
+    private fun nearest(admin: ServerPlayer): BoardData? =
+        state().boards.filter { it.world == admin.level().dimension() }
+            .minByOrNull { it.pos.distanceToSqr(admin.position()) }
+            ?.takeIf { it.pos.distanceToSqr(admin.position()) <= 400.0 }
 
-    private fun find(admin: ServerPlayerEntity, id: Int?): BoardData? {
+    private fun find(admin: ServerPlayer, id: Int?): BoardData? {
         val data = if (id == null) nearest(admin) else state().boards.firstOrNull { it.id == id }
-        if (data == null) admin.sendMessage(DuelText.error(if (id == null) "No leaderboard within 20 blocks. Use /duel admin board list." else "No leaderboard #$id."))
+        if (data == null) admin.sendSystemMessage(DuelText.error(if (id == null) "No leaderboard within 20 blocks. Use /duel admin board list." else "No leaderboard #$id."))
         return data
     }
 
@@ -326,36 +327,36 @@ object DuelBoards {
         val index = st.boards.indexOfFirst { it.id == old.id }
         if (index >= 0) st.boards.removeAt(index)
         if (new != null) { st.boards.add(if (index >= 0) index else st.boards.size, new); activate(new) }
-        st.markDirty()
+        st.setDirty()
         dirty = true
         lastRefresh = -10_000
     }
 
-    fun remove(admin: ServerPlayerEntity, id: Int?) {
+    fun remove(admin: ServerPlayer, id: Int?) {
         val data = find(admin, id) ?: return
         replace(data, null)
-        admin.sendMessage(DuelText.info("Removed leaderboard #${data.id}."))
+        admin.sendSystemMessage(DuelText.info("Removed leaderboard #${data.id}."))
     }
 
-    fun move(admin: ServerPlayerEntity, id: Int?) {
+    fun move(admin: ServerPlayer, id: Int?) {
         val data = find(admin, id) ?: return
-        replace(data, data.copy(world = admin.entityWorld.registryKey, pos = admin.entityPos, yaw = admin.yaw))
-        admin.sendMessage(DuelText.info("Moved leaderboard #${data.id} here (statues face the way you're looking)."))
+        replace(data, data.copy(world = admin.level().dimension(), pos = admin.position(), yaw = admin.yRot))
+        admin.sendSystemMessage(DuelText.info("Moved leaderboard #${data.id} here (statues face the way you're looking)."))
     }
 
-    fun togglePodium(admin: ServerPlayerEntity, id: Int?) = set(admin, id, "podium", "toggle")
+    fun togglePodium(admin: ServerPlayer, id: Int?) = set(admin, id, "podium", "toggle")
 
-    fun setRows(admin: ServerPlayerEntity, id: Int, rows: Int) = set(admin, id, "rows", rows.toString())
+    fun setRows(admin: ServerPlayer, id: Int, rows: Int) = set(admin, id, "rows", rows.toString())
 
     /**
      * `/duel admin board set <id> <setting> <value>`. Numbers can be absolute ("3.5") or relative ("+0.1", "-0.1");
      * toggles take on/off/toggle; height takes "auto"; title takes any text ("&" colour codes) or "default".
      */
-    fun set(admin: ServerPlayerEntity, id: Int?, setting: String, value: String) {
+    fun set(admin: ServerPlayer, id: Int?, setting: String, value: String) {
         val data = find(admin, id) ?: return
         fun num(current: Double, min: Double, max: Double): Double? {
             val v = value.trim()
-            val parsed = v.toDoubleOrNull() ?: return null.also { admin.sendMessage(DuelText.error("'$v' isn't a number.")) }
+            val parsed = v.toDoubleOrNull() ?: return null.also { admin.sendSystemMessage(DuelText.error("'$v' isn't a number.")) }
             val result = if (v.startsWith("+") || (v.startsWith("-") && setting != "height")) current + parsed else parsed
             return (Math.round(result.coerceIn(min, max) * 100) / 100.0)
         }
@@ -363,14 +364,14 @@ object DuelBoards {
             "on", "true", "yes" -> true
             "off", "false", "no" -> false
             "toggle", "" -> !current
-            else -> null.also { admin.sendMessage(DuelText.error("Use on, off or toggle.")) }
+            else -> null.also { admin.sendSystemMessage(DuelText.error("Use on, off or toggle.")) }
         }
         val updated = when (setting.lowercase()) {
             "height" -> if (value.equals("auto", ignoreCase = true)) data.copy(height = -1.0) else {
                 // Relative changes start from wherever the text is now, even in automatic mode.
                 val current = live.firstOrNull { it.data.id == data.id }?.mainHeight() ?: 3.0
                 val v = value.trim()
-                val parsed = v.toDoubleOrNull() ?: return admin.sendMessage(DuelText.error("'$v' isn't a number."))
+                val parsed = v.toDoubleOrNull() ?: return admin.sendSystemMessage(DuelText.error("'$v' isn't a number."))
                 val h = if (v.startsWith("+") || v.startsWith("-")) current + parsed else parsed
                 data.copy(height = Math.round(h.coerceIn(0.0, 20.0) * 100) / 100.0)
             }
@@ -383,69 +384,69 @@ object DuelBoards {
             "look" -> data.copy(look = flag(data.look) ?: return)
             "background" -> data.copy(background = flag(data.background) ?: return)
             "title" -> data.copy(title = if (value.equals("default", ignoreCase = true)) "" else value.take(80))
-            else -> return admin.sendMessage(DuelText.error("Unknown setting. Use: ${settingNames.joinToString()}"))
+            else -> return admin.sendSystemMessage(DuelText.error("Unknown setting. Use: ${settingNames.joinToString()}"))
         }
         replace(data, updated)
         edit(admin, data.id)
     }
 
     /** `/duel admin board edit [id]`: a chat panel with clickable nudge buttons for every setting. */
-    fun edit(admin: ServerPlayerEntity, id: Int?) {
+    fun edit(admin: ServerPlayer, id: Int?) {
         val data = find(admin, id) ?: return
         val b = live.firstOrNull { it.data.id == data.id }
         val cmd = "/duel admin board set ${data.id}"
-        fun btn(label: String, run: String, hover: String, color: Formatting = Formatting.YELLOW): MutableText =
-            Text.literal("[$label]").formatted(color).styled {
-                it.withClickEvent(ClickEvent.RunCommand(run)).withHoverEvent(HoverEvent.ShowText(Text.literal(hover)))
+        fun btn(label: String, run: String, hover: String, color: ChatFormatting = ChatFormatting.YELLOW): MutableComponent =
+            Component.literal("[$label]").withStyle(color).withStyle {
+                it.withClickEvent(ClickEvent.RunCommand(run)).withHoverEvent(HoverEvent.ShowText(Component.literal(hover)))
             }
-        fun row(label: String, value: String, setting: String, step: String, extra: MutableText? = null): Text {
-            val t = Text.literal("   $label ").formatted(Formatting.GRAY)
-                .append(Text.literal(value).formatted(Formatting.WHITE)).append(Text.literal("  "))
-                .append(btn("−", "$cmd $setting -$step", "−$step")).append(Text.literal(" "))
+        fun row(label: String, value: String, setting: String, step: String, extra: MutableComponent? = null): Component {
+            val t = Component.literal("   $label ").withStyle(ChatFormatting.GRAY)
+                .append(Component.literal(value).withStyle(ChatFormatting.WHITE)).append(Component.literal("  "))
+                .append(btn("−", "$cmd $setting -$step", "−$step")).append(Component.literal(" "))
                 .append(btn("+", "$cmd $setting +$step", "+$step"))
-            if (extra != null) t.append(Text.literal(" ")).append(extra)
+            if (extra != null) t.append(Component.literal(" ")).append(extra)
             return t
         }
-        fun toggle(label: String, on: Boolean, setting: String): MutableText =
-            Text.literal("$label ").formatted(Formatting.GRAY)
-                .append(btn(if (on) "ON" else "OFF", "$cmd $setting toggle", "Click to switch", if (on) Formatting.GREEN else Formatting.RED))
+        fun toggle(label: String, on: Boolean, setting: String): MutableComponent =
+            Component.literal("$label ").withStyle(ChatFormatting.GRAY)
+                .append(btn(if (on) "ON" else "OFF", "$cmd $setting toggle", "Click to switch", if (on) ChatFormatting.GREEN else ChatFormatting.RED))
 
-        admin.sendMessage(DuelText.prefixed(Text.literal("Leaderboard #${data.id} · ${data.kind}").formatted(Formatting.GOLD, Formatting.BOLD)
-            .append(Text.literal("  (click to adjust; changes show instantly)").formatted(Formatting.DARK_GRAY))))
+        admin.sendSystemMessage(DuelText.prefixed(Component.literal("Leaderboard #${data.id} · ${data.kind}").withStyle(ChatFormatting.GOLD, ChatFormatting.BOLD)
+            .append(Component.literal("  (click to adjust; changes show instantly)").withStyle(ChatFormatting.DARK_GRAY))))
         val h = b?.mainHeight() ?: 0.0
-        admin.sendMessage(row("Text height", "%.2f".format(h) + if (data.height < 0) " (auto)" else "", "height", "0.1",
-            btn("auto", "$cmd height auto", "Just above the statues' name tags", Formatting.AQUA)))
-        admin.sendMessage(row("Gap above \"You\" line", "%.2f".format(data.youGap), "yougap", "0.05"))
-        admin.sendMessage(row("Text size", "%.2f".format(data.scale), "scale", "0.1"))
-        admin.sendMessage(row("Rows", "${data.rows}", "rows", "1"))
-        admin.sendMessage(row("Statue spacing", "%.2f".format(data.spacing), "spacing", "0.1"))
-        admin.sendMessage(row("#1 raised by", "%.2f".format(data.raise), "raise", "0.1"))
-        admin.sendMessage(Text.literal("   ").append(toggle("Podium", data.podium, "podium")).append(Text.literal("   "))
-            .append(toggle("Statues look at players", data.look, "look")).append(Text.literal("   "))
+        admin.sendSystemMessage(row("Text height", "%.2f".format(h) + if (data.height < 0) " (auto)" else "", "height", "0.1",
+            btn("auto", "$cmd height auto", "Just above the statues' name tags", ChatFormatting.AQUA)))
+        admin.sendSystemMessage(row("Gap above \"You\" line", "%.2f".format(data.youGap), "yougap", "0.05"))
+        admin.sendSystemMessage(row("Text size", "%.2f".format(data.scale), "scale", "0.1"))
+        admin.sendSystemMessage(row("Rows", "${data.rows}", "rows", "1"))
+        admin.sendSystemMessage(row("Statue spacing", "%.2f".format(data.spacing), "spacing", "0.1"))
+        admin.sendSystemMessage(row("#1 raised by", "%.2f".format(data.raise), "raise", "0.1"))
+        admin.sendSystemMessage(Component.literal("   ").append(toggle("Podium", data.podium, "podium")).append(Component.literal("   "))
+            .append(toggle("Statues look at players", data.look, "look")).append(Component.literal("   "))
             .append(toggle("Background", data.background, "background")))
-        admin.sendMessage(Text.literal("   Title ").formatted(Formatting.GRAY)
-            .append(if (data.title.isBlank()) Text.literal("default").formatted(Formatting.WHITE) else Text.literal(data.title.replace('&', '§')))
-            .append(Text.literal("  "))
-            .append(Text.literal("[change]").formatted(Formatting.YELLOW).styled {
-                it.withClickEvent(ClickEvent.SuggestCommand("$cmd title ")).withHoverEvent(HoverEvent.ShowText(Text.literal("Type a title; & colour codes work")))
+        admin.sendSystemMessage(Component.literal("   Title ").withStyle(ChatFormatting.GRAY)
+            .append(if (data.title.isBlank()) Component.literal("default").withStyle(ChatFormatting.WHITE) else Component.literal(data.title.replace('&', '§')))
+            .append(Component.literal("  "))
+            .append(Component.literal("[change]").withStyle(ChatFormatting.YELLOW).withStyle {
+                it.withClickEvent(ClickEvent.SuggestCommand("$cmd title ")).withHoverEvent(HoverEvent.ShowText(Component.literal("Type a title; & colour codes work")))
             })
-            .append(Text.literal(" ")).append(btn("default", "$cmd title default", "Back to ⚔ DUEL LEADERBOARD ⚔", Formatting.AQUA)))
-        admin.sendMessage(Text.literal("   ")
-            .append(btn("Move here", "/duel admin board move ${data.id}", "Move it to where you stand, facing your way", Formatting.AQUA))
-            .append(Text.literal(" "))
-            .append(btn("Remove", "/duel admin board remove ${data.id}", "Remove this board", Formatting.RED)))
+            .append(Component.literal(" ")).append(btn("default", "$cmd title default", "Back to ⚔ DUEL LEADERBOARD ⚔", ChatFormatting.AQUA)))
+        admin.sendSystemMessage(Component.literal("   ")
+            .append(btn("Move here", "/duel admin board move ${data.id}", "Move it to where you stand, facing your way", ChatFormatting.AQUA))
+            .append(Component.literal(" "))
+            .append(btn("Remove", "/duel admin board remove ${data.id}", "Remove this board", ChatFormatting.RED)))
     }
 
-    fun list(admin: ServerPlayerEntity) {
+    fun list(admin: ServerPlayer) {
         val boards = state().boards
-        if (boards.isEmpty()) return admin.sendMessage(DuelText.info("No leaderboards placed. Stand somewhere and run /duel admin board place <board>."))
-        admin.sendMessage(DuelText.prefixed(Text.literal("Placed leaderboards").formatted(Formatting.GOLD, Formatting.BOLD)))
+        if (boards.isEmpty()) return admin.sendSystemMessage(DuelText.info("No leaderboards placed. Stand somewhere and run /duel admin board place <board>."))
+        admin.sendSystemMessage(DuelText.prefixed(Component.literal("Placed leaderboards").withStyle(ChatFormatting.GOLD, ChatFormatting.BOLD)))
         for (b in boards) {
-            val where = "%s %.0f, %.0f, %.0f".format(b.world.value.path, b.pos.x, b.pos.y, b.pos.z)
-            admin.sendMessage(Text.literal("   #${b.id} ${b.kind} · ${b.rows} rows · podium ${if (b.podium) "on" else "off"} · $where  ").formatted(Formatting.GRAY)
-                .append(DuelText.button("Edit", Formatting.YELLOW, "/duel admin board edit ${b.id}", "Adjust this board"))
-                .append(Text.literal(" "))
-                .append(DuelText.button("Remove", Formatting.RED, "/duel admin board remove ${b.id}", "Remove this board")))
+            val where = "%s %.0f, %.0f, %.0f".format(b.world.identifier().path, b.pos.x, b.pos.y, b.pos.z)
+            admin.sendSystemMessage(Component.literal("   #${b.id} ${b.kind} · ${b.rows} rows · podium ${if (b.podium) "on" else "off"} · $where  ").withStyle(ChatFormatting.GRAY)
+                .append(DuelText.button("Edit", ChatFormatting.YELLOW, "/duel admin board edit ${b.id}", "Adjust this board"))
+                .append(Component.literal(" "))
+                .append(DuelText.button("Remove", ChatFormatting.RED, "/duel admin board remove ${b.id}", "Remove this board")))
         }
     }
 }

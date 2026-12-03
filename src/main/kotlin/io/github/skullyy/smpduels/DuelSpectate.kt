@@ -14,18 +14,18 @@ import io.github.skullyy.smpduels.wild.WildManager
 import java.util.UUID
 import kotlin.math.atan2
 import kotlin.math.sqrt
-import net.minecraft.entity.effect.StatusEffects
-import net.minecraft.item.Items
-import net.minecraft.screen.ScreenHandlerType
+import net.minecraft.world.effect.MobEffects
+import net.minecraft.world.item.Items
+import net.minecraft.world.inventory.MenuType
 import net.minecraft.server.MinecraftServer
-import net.minecraft.server.network.ServerPlayerEntity
-import net.minecraft.server.world.ServerWorld
-import net.minecraft.text.Text
-import net.minecraft.util.Formatting
-import net.minecraft.util.math.Box
-import net.minecraft.util.math.MathHelper
-import net.minecraft.util.math.Vec3d
-import net.minecraft.world.GameMode
+import net.minecraft.server.level.ServerPlayer
+import net.minecraft.server.level.ServerLevel
+import net.minecraft.network.chat.Component
+import net.minecraft.ChatFormatting
+import net.minecraft.world.phys.AABB
+import net.minecraft.util.Mth
+import net.minecraft.world.phys.Vec3
+import net.minecraft.world.level.GameType
 
 /**
  * `/duel spectate`: watch a duel in spectator mode.
@@ -38,12 +38,12 @@ import net.minecraft.world.GameMode
 object DuelSpectate {
     private lateinit var server: MinecraftServer
     private val config get() = Duels.config
-    private val now get() = server.ticks
+    private val now get() = server.tickCount
     private fun state() = DuelSavedState.get(server)
 
     /** Spectator → the duel they're watching. Only online players; the saved record covers everyone else. */
     private val watching = HashMap<UUID, Duel>()
-    private val lastInside = HashMap<UUID, Vec3d>()
+    private val lastInside = HashMap<UUID, Vec3>()
     private val noticeAt = HashMap<UUID, Int>()
 
     fun init(server: MinecraftServer) {
@@ -52,11 +52,11 @@ object DuelSpectate {
     }
 
     fun isSpectating(uuid: UUID): Boolean = watching.containsKey(uuid)
-    fun spectatorsOf(duel: Duel): List<ServerPlayerEntity> =
+    fun spectatorsOf(duel: Duel): List<ServerPlayer> =
         watching.entries.filter { it.value === duel }.mapNotNull { DuelManager.player(it.key) }
 
     /** The game mode a spectator will go back to, or null if they aren't spectating. Used for duel eligibility. */
-    fun originalMode(uuid: UUID): GameMode? = if (this::server.isInitialized) state().spectators[uuid]?.gameMode else null
+    fun originalMode(uuid: UUID): GameType? = if (this::server.isInitialized) state().spectators[uuid]?.gameMode else null
 
     private fun watchable(): List<Duel> =
         DuelManager.activeDuels().filter { it.settings.allowSpectators && it.phase != DuelPhase.ENDING }
@@ -64,27 +64,27 @@ object DuelSpectate {
     // Commands
 
     /** `/duel spectate`: a menu of the duels that can be watched (or straight in if there's only one). */
-    fun openList(player: ServerPlayerEntity) {
-        if (!config.spectatorsEnabled) return player.sendMessage(DuelText.error("Spectating is disabled on this server."))
+    fun openList(player: ServerPlayer) {
+        if (!config.spectatorsEnabled) return player.sendSystemMessage(DuelText.error("Spectating is disabled on this server."))
         val duels = watchable()
-        if (duels.isEmpty()) return player.sendMessage(DuelText.info("No duels to watch right now."))
+        if (duels.isEmpty()) return player.sendSystemMessage(DuelText.info("No duels to watch right now."))
         if (duels.size == 1) return spectate(player, duels[0])
 
-        val gui = SimpleGui(ScreenHandlerType.GENERIC_9X3, player, false)
-        gui.title = Text.literal("Watch a duel")
-        for (i in 0 until gui.size) gui.setSlot(i, GuiElementBuilder(Items.GRAY_STAINED_GLASS_PANE).hideTooltip())
+        val gui = SimpleGui(MenuType.GENERIC_9x3, player, false)
+        gui.title = Component.literal("Watch a duel")
+        for (i in 0 until gui.size) gui.setSlot(i, GuiElementBuilder(Items.STAINED_GLASS_PANE.gray()).hideTooltip())
         duels.take(gui.size).forEachIndexed { i, duel ->
             val pa = DuelManager.player(duel.a.uuid)
             val item = GuiElementBuilder(Items.PLAYER_HEAD)
-                .setName(Text.literal(duel.title()).formatted(Formatting.GOLD, Formatting.BOLD))
-                .addLoreLine(Text.literal(duel.settings.summary()).formatted(Formatting.GRAY))
-                .addLoreLine(Text.literal(status(duel)).formatted(Formatting.YELLOW))
-                .addLoreLine(Text.literal(if (duel.isTeam) "Still standing: ${duel.alive(0).size} vs ${duel.alive(1).size}"
-                    else "${duel.a.name} ❤ ${DuelText.hearts(pa?.health ?: 0f)}   ${duel.b.name} ❤ ${DuelText.hearts(DuelManager.player(duel.b.uuid)?.health ?: 0f)}").formatted(Formatting.RED))
-                .addLoreLine(Text.literal("👁 ${spectatorsOf(duel).size} watching").formatted(Formatting.DARK_GRAY))
-                .addLoreLine(Text.empty())
-                .addLoreLine(Text.literal("Click to watch").formatted(Formatting.GREEN))
-                .setCallback { _, _, _ ->
+                .setName(Component.literal(duel.title()).withStyle(ChatFormatting.GOLD, ChatFormatting.BOLD))
+                .addLoreLine(Component.literal(duel.settings.summary()).withStyle(ChatFormatting.GRAY))
+                .addLoreLine(Component.literal(status(duel)).withStyle(ChatFormatting.YELLOW))
+                .addLoreLine(Component.literal(if (duel.isTeam) "Still standing: ${duel.alive(0).size} vs ${duel.alive(1).size}"
+                    else "${duel.a.name} ❤ ${DuelText.hearts(pa?.health ?: 0f)}   ${duel.b.name} ❤ ${DuelText.hearts(DuelManager.player(duel.b.uuid)?.health ?: 0f)}").withStyle(ChatFormatting.RED))
+                .addLoreLine(Component.literal("👁 ${spectatorsOf(duel).size} watching").withStyle(ChatFormatting.DARK_GRAY))
+                .addLoreLine(Component.empty())
+                .addLoreLine(Component.literal("Click to watch").withStyle(ChatFormatting.GREEN))
+                .setCallback { _, _, _, _ ->
                     gui.close()
                     spectate(player, duel)
                 }
@@ -95,9 +95,9 @@ object DuelSpectate {
     }
 
     /** `/duel spectate <player>`: watch the duel [target] is fighting in (or watching). */
-    fun spectatePlayer(player: ServerPlayerEntity, target: ServerPlayerEntity) {
+    fun spectatePlayer(player: ServerPlayer, target: ServerPlayer) {
         val duel = DuelManager.duelOf(target.uuid) ?: watching[target.uuid]
-            ?: return player.sendMessage(DuelText.error("${target.name.string} isn't in a duel."))
+            ?: return player.sendSystemMessage(DuelText.error("${target.name.string} isn't in a duel."))
         spectate(player, duel)
     }
 
@@ -107,7 +107,7 @@ object DuelSpectate {
         DuelPhase.ENDING -> "Just ended"
     }
 
-    private fun spectateError(player: ServerPlayerEntity, duel: Duel): String? = when {
+    private fun spectateError(player: ServerPlayer, duel: Duel): String? = when {
         !config.spectatorsEnabled -> "Spectating is disabled on this server."
         duel.has(player.uuid) -> "You're in that duel!"
         DuelManager.duelOf(player.uuid) != null -> "You're in a duel."
@@ -116,67 +116,67 @@ object DuelSpectate {
         !duel.settings.allowSpectators -> "That duel is private."
         watching[player.uuid] === duel -> "You're already watching that duel."
         isSpectating(player.uuid) -> null // switching duels: already safely saved
-        player.isDead || player.isSleeping -> "You can't spectate right now."
+        player.isDeadOrDying || player.isSleeping -> "You can't spectate right now."
         DuelManager.combatSecondsLeft(player.uuid) > 0 -> "You can't spectate while in combat (${DuelManager.combatSecondsLeft(player.uuid)}s)."
         player.fallDistance > 3.0 -> "You can't spectate while falling."
         // Spectators can't be hurt, so spectating mustn't be a way to wait out danger.
         player.isOnFire || player.isInLava -> "You can't spectate while burning."
-        player.hasStatusEffect(StatusEffects.POISON) || player.hasStatusEffect(StatusEffects.WITHER) -> "You can't spectate while poisoned or withering."
-        player.air < player.maxAir -> "You can't spectate while out of breath."
+        player.hasEffect(MobEffects.POISON) || player.hasEffect(MobEffects.WITHER) -> "You can't spectate while poisoned or withering."
+        player.airSupply < player.maxAirSupply -> "You can't spectate while out of breath."
         player.health < config.spectateMinHearts * 2f -> "You need at least ${config.spectateMinHearts} hearts to spectate."
-        player.gameMode == GameMode.SPECTATOR -> "You're already in spectator mode."
+        player.gameMode() == GameType.SPECTATOR -> "You're already in spectator mode."
         else -> null
     }
 
-    fun spectate(player: ServerPlayerEntity, duel: Duel) {
-        spectateError(player, duel)?.let { return player.sendMessage(DuelText.error(it)) }
-        val (world, _) = area(duel) ?: return player.sendMessage(DuelText.error("That duel can't be watched right now."))
+    fun spectate(player: ServerPlayer, duel: Duel) {
+        spectateError(player, duel)?.let { return player.sendSystemMessage(DuelText.error(it)) }
+        val (world, _) = area(duel) ?: return player.sendSystemMessage(DuelText.error("That duel can't be watched right now."))
 
         val previous = watching[player.uuid]
         if (previous != null) {
             DuelManager.hudOf(previous)?.removeSpectator(player)
         } else {
             // Save where they are BEFORE moving them, so a crash at any point still sends them home.
-            state().setSpectator(player.uuid, SpectatorReturn(Spot.of(player), player.gameMode ?: GameMode.SURVIVAL))
-            player.closeHandledScreen()
-            if (player.hasVehicle()) player.stopRiding()
-            player.changeGameMode(GameMode.SPECTATOR)
+            state().setSpectator(player.uuid, SpectatorReturn(Spot.of(player), player.gameMode() ?: GameType.SURVIVAL))
+            player.closeContainer()
+            if (player.isPassenger()) player.stopRiding()
+            player.setGameMode(GameType.SPECTATOR)
         }
         watching[player.uuid] = duel
         lastInside.remove(player.uuid)
-        player.setCameraEntity(player)
+        player.setCamera(player)
 
         val view = viewpoint(duel, world)
-        player.teleport(world, view.pos.x, view.pos.y, view.pos.z, emptySet(), view.yaw, view.pitch, false)
+        player.teleportTo(world, view.pos.x, view.pos.y, view.pos.z, emptySet(), view.yaw, view.pitch, false)
         DuelManager.hudOf(duel)?.addSpectator(player)
         WildManager.siteOf(duel)?.let { WildManager.sendBorder(player, it) }
 
-        player.sendMessage(
-            DuelText.prefixed(Text.literal("👁 Watching ${duel.title()}. ").formatted(Formatting.AQUA))
-                .append(DuelText.button("Leave", Formatting.GRAY, "/duel leave", "Go back to where you were"))
+        player.sendSystemMessage(
+            DuelText.prefixed(Component.literal("👁 Watching ${duel.title()}. ").withStyle(ChatFormatting.AQUA))
+                .append(DuelText.button("Leave", ChatFormatting.GRAY, "/duel leave", "Go back to where you were"))
         )
-        player.sendMessage(Text.literal("   Left-click a duelist to see through their eyes, sneak to stop.").formatted(Formatting.DARK_GRAY))
-        val note = DuelText.prefixed(Text.literal("👁 ${player.name.string} is watching.").formatted(Formatting.DARK_GRAY))
-        duel.participants.forEach { DuelManager.player(it.uuid)?.sendMessage(note) }
+        player.sendSystemMessage(Component.literal("   Left-click a duelist to see through their eyes, sneak to stop.").withStyle(ChatFormatting.DARK_GRAY))
+        val note = DuelText.prefixed(Component.literal("👁 ${player.name.string} is watching.").withStyle(ChatFormatting.DARK_GRAY))
+        duel.participants.forEach { DuelManager.player(it.uuid)?.sendSystemMessage(note) }
     }
 
     /** `/duel leave`. */
-    fun leave(player: ServerPlayerEntity) {
+    fun leave(player: ServerPlayer) {
         if (!isSpectating(player.uuid) && !state().spectators.containsKey(player.uuid)) {
-            return player.sendMessage(DuelText.error("You're not spectating a duel."))
+            return player.sendSystemMessage(DuelText.error("You're not spectating a duel."))
         }
         stop(player)
-        player.sendMessage(DuelText.info("Stopped spectating. You're back where you were."))
+        player.sendSystemMessage(DuelText.info("Stopped spectating. You're back where you were."))
     }
 
     /** Puts a spectator back where they were, in their old game mode. Safe to call for anyone. */
-    fun stop(player: ServerPlayerEntity) {
+    fun stop(player: ServerPlayer) {
         val duel = watching.remove(player.uuid)
         lastInside.remove(player.uuid)
         if (duel != null) DuelManager.hudOf(duel)?.removeSpectator(player)
         val record = state().spectators[player.uuid] ?: return
-        player.setCameraEntity(player)
-        player.changeGameMode(record.gameMode)
+        player.setCamera(player)
+        player.setGameMode(record.gameMode)
         DuelManager.teleportHome(player, record.spot)
         if (duel != null && duel.settings.location == DuelLocation.WILD) WildManager.sendRealBorder(player)
         state().clearSpectator(player.uuid)
@@ -193,14 +193,14 @@ object DuelSpectate {
         }
     }
 
-    fun onJoin(player: ServerPlayerEntity) {
+    fun onJoin(player: ServerPlayer) {
         if (!state().spectators.containsKey(player.uuid)) return
         stop(player)
-        player.sendMessage(DuelText.info("You were spectating a duel when you left. You've been put back where you were."))
+        player.sendSystemMessage(DuelText.info("You were spectating a duel when you left. You've been put back where you were."))
     }
 
     /** They keep their saved record and are put back on their next login. */
-    fun onDisconnect(player: ServerPlayerEntity) {
+    fun onDisconnect(player: ServerPlayer) {
         val duel = watching.remove(player.uuid) ?: return
         lastInside.remove(player.uuid)
         DuelManager.hudOf(duel)?.removeSpectator(player)
@@ -217,7 +217,7 @@ object DuelSpectate {
         if (!this::server.isInitialized || !state().spectators.containsKey(uuid)) return
         DuelManager.player(uuid)?.let {
             stop(it)
-            it.sendMessage(DuelText.info("Stopped spectating: your duel is starting."))
+            it.sendSystemMessage(DuelText.info("Stopped spectating: your duel is starting."))
         }
     }
 
@@ -229,69 +229,69 @@ object DuelSpectate {
             if (!player.isSpectator) {
                 // Someone changed their game mode (an admin, another mod): stop cleanly rather than leave them stranded.
                 stop(player)
-                player.sendMessage(DuelText.info("Stopped spectating."))
+                player.sendSystemMessage(DuelText.info("Stopped spectating."))
                 continue
             }
             val (world, box) = area(duel) ?: continue
-            val pos = player.entityPos
-            if (player.entityWorld === world && box.contains(pos)) {
+            val pos = player.position()
+            if (player.level() === world && box.contains(pos)) {
                 lastInside[uuid] = pos
                 continue
             }
-            player.setCameraEntity(player)
+            player.setCamera(player)
             val back = lastInside[uuid]
             if (back != null) {
-                player.teleport(world, back.x, back.y, back.z, emptySet(), player.yaw, player.pitch, false)
+                player.teleportTo(world, back.x, back.y, back.z, emptySet(), player.yRot, player.xRot, false)
             } else {
                 val view = viewpoint(duel, world)
-                player.teleport(world, view.pos.x, view.pos.y, view.pos.z, emptySet(), view.yaw, view.pitch, false)
+                player.teleportTo(world, view.pos.x, view.pos.y, view.pos.z, emptySet(), view.yaw, view.pitch, false)
             }
             notice(player)
         }
     }
 
-    private fun notice(player: ServerPlayerEntity) {
+    private fun notice(player: ServerPlayer) {
         val last = noticeAt[player.uuid]
         if (last != null && now - last < 40) return
         noticeAt[player.uuid] = now
-        player.sendMessage(DuelText.error("You can't leave the duel while spectating. /duel leave to go back."), true)
+        player.sendSystemMessage(DuelText.error("You can't leave the duel while spectating. /duel leave to go back."), true)
     }
 
     // Geometry
 
     /** Where spectators of [duel] may be: the fight area plus a margin. */
-    private fun area(duel: Duel): Pair<ServerWorld, Box>? {
+    private fun area(duel: Duel): Pair<ServerLevel, AABB>? {
         val margin = config.spectatorMargin.coerceIn(0, 64).toDouble()
         val (world, box) = when (duel.settings.location) {
             DuelLocation.ARENA -> ArenaManager.fightArea()
             DuelLocation.WILD -> WildManager.fightArea(duel)
             DuelLocation.KIT -> KitMaps.fightArea(duel)
         } ?: return null
-        return world to Box(box.minX - margin, box.minY - 2, box.minZ - margin, box.maxX + margin, box.maxY + 16, box.maxZ + margin)
+        return world to AABB(box.minX - margin, box.minY - 2, box.minZ - margin, box.maxX + margin, box.maxY + 16, box.maxZ + margin)
     }
 
     /** A spot beside the two duelists, a little above them, looking at the middle of the fight. */
-    private fun viewpoint(duel: Duel, world: ServerWorld): Spot {
+    private fun viewpoint(duel: Duel, world: ServerLevel): Spot {
         // The middle of each team (players still standing, or everyone), so team duels are framed too.
-        fun centre(t: Int): Vec3d {
+        fun centre(t: Int): Vec3 {
             val team = duel.alive(t).ifEmpty { duel.team(t) }
-            val spots = team.map { part -> DuelManager.player(part.uuid)?.takeIf { it.entityWorld === world }?.entityPos ?: part.spawn.pos }
-            return Vec3d(spots.sumOf { it.x } / spots.size, spots.sumOf { it.y } / spots.size, spots.sumOf { it.z } / spots.size)
+            val spots = team.map { part -> DuelManager.player(part.uuid)?.takeIf { it.level() === world }?.position() ?: part.spawn.pos }
+            return Vec3(spots.sumOf { it.x } / spots.size, spots.sumOf { it.y } / spots.size, spots.sumOf { it.z } / spots.size)
         }
         val a = centre(0)
         val b = centre(1)
-        val mid = Vec3d((a.x + b.x) / 2, (a.y + b.y) / 2 + 1, (a.z + b.z) / 2)
+        val mid = Vec3((a.x + b.x) / 2, (a.y + b.y) / 2 + 1, (a.z + b.z) / 2)
         val dx = b.x - a.x
         val dz = b.z - a.z
         val len = sqrt(dx * dx + dz * dz)
         val (px, pz) = if (len < 0.5) 1.0 to 0.0 else -dz / len to dx / len
         val box = area(duel)?.second
-        var pos = Vec3d(mid.x + px * 9, mid.y + 5, mid.z + pz * 9)
+        var pos = Vec3(mid.x + px * 9, mid.y + 5, mid.z + pz * 9)
         if (box != null) {
-            pos = Vec3d(
-                MathHelper.clamp(pos.x, box.minX + 1, box.maxX - 1),
-                MathHelper.clamp(pos.y, box.minY + 1, box.maxY - 1),
-                MathHelper.clamp(pos.z, box.minZ + 1, box.maxZ - 1),
+            pos = Vec3(
+                Mth.clamp(pos.x, box.minX + 1, box.maxX - 1),
+                Mth.clamp(pos.y, box.minY + 1, box.maxY - 1),
+                Mth.clamp(pos.z, box.minZ + 1, box.maxZ - 1),
             )
         }
         val lx = mid.x - pos.x
@@ -299,6 +299,6 @@ object DuelSpectate {
         val lz = mid.z - pos.z
         val yaw = (Math.toDegrees(atan2(lz, lx)) - 90.0).toFloat()
         val pitch = (-Math.toDegrees(atan2(ly, sqrt(lx * lx + lz * lz)))).toFloat()
-        return Spot(world.registryKey, pos, yaw, pitch)
+        return Spot(world.dimension(), pos, yaw, pitch)
     }
 }

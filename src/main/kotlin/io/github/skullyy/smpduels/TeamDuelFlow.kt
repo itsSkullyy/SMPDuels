@@ -8,18 +8,18 @@ import io.github.skullyy.smpduels.model.EndReason
 import io.github.skullyy.smpduels.model.Participant
 import io.github.skullyy.smpduels.model.Stakes
 import java.util.UUID
-import net.minecraft.entity.EquipmentSlot
-import net.minecraft.entity.effect.StatusEffectInstance
-import net.minecraft.entity.effect.StatusEffects
-import net.minecraft.item.ItemStack
-import net.minecraft.item.Items
-import net.minecraft.server.network.ServerPlayerEntity
-import net.minecraft.sound.SoundEvents
-import net.minecraft.text.ClickEvent
-import net.minecraft.text.HoverEvent
-import net.minecraft.text.Text
-import net.minecraft.util.Formatting
-import net.minecraft.world.GameMode
+import net.minecraft.world.entity.EquipmentSlot
+import net.minecraft.world.effect.MobEffectInstance
+import net.minecraft.world.effect.MobEffects
+import net.minecraft.world.item.ItemStack
+import net.minecraft.world.item.Items
+import net.minecraft.server.level.ServerPlayer
+import net.minecraft.sounds.SoundEvents
+import net.minecraft.network.chat.ClickEvent
+import net.minecraft.network.chat.HoverEvent
+import net.minecraft.network.chat.Component
+import net.minecraft.ChatFormatting
+import net.minecraft.world.level.GameType
 
 // Team duels (2v2, 3v3): eliminations, kill rewards, last stand, draw votes, and how they end.
 
@@ -48,19 +48,19 @@ internal fun DuelManager.tickTeamFight(duel: Duel) {
             val p = player(part.uuid) ?: continue
             val mine = duel.alive(part.team).size
             val theirs = duel.alive(1 - part.team).size
-            val bar = Text.literal(clock).formatted(if (urgent) Formatting.RED else Formatting.GRAY)
-                .append(Text.literal("   $mine").formatted(Formatting.BLUE, Formatting.BOLD))
-                .append(Text.literal(" vs ").formatted(Formatting.GRAY))
-                .append(Text.literal("$theirs").formatted(Formatting.RED, Formatting.BOLD))
-            if (part.eliminated) bar.append(Text.literal("   ☠ out · watching").formatted(Formatting.DARK_GRAY))
-            p.sendMessage(bar, true)
+            val bar = Component.literal(clock).withStyle(if (urgent) ChatFormatting.RED else ChatFormatting.GRAY)
+                .append(Component.literal("   $mine").withStyle(ChatFormatting.BLUE, ChatFormatting.BOLD))
+                .append(Component.literal(" vs ").withStyle(ChatFormatting.GRAY))
+                .append(Component.literal("$theirs").withStyle(ChatFormatting.RED, ChatFormatting.BOLD))
+            if (part.eliminated) bar.append(Component.literal("   ☠ out · watching").withStyle(ChatFormatting.DARK_GRAY))
+            p.sendSystemMessage(bar, true)
         }
         val watchers = DuelSpectate.spectatorsOf(duel)
         if (watchers.isNotEmpty()) {
-            val bar = Text.literal("👁 ${duel.alive(0).size} vs ${duel.alive(1).size} · ").formatted(Formatting.AQUA)
-                .append(Text.literal(clock).formatted(if (urgent) Formatting.RED else Formatting.GRAY))
-                .append(Text.literal(" · /duel leave").formatted(Formatting.DARK_GRAY))
-            watchers.forEach { it.sendMessage(bar, true) }
+            val bar = Component.literal("👁 ${duel.alive(0).size} vs ${duel.alive(1).size} · ").withStyle(ChatFormatting.AQUA)
+                .append(Component.literal(clock).withStyle(if (urgent) ChatFormatting.RED else ChatFormatting.GRAY))
+                .append(Component.literal(" · /duel leave").withStyle(ChatFormatting.DARK_GRAY))
+            watchers.forEach { it.sendSystemMessage(bar, true) }
         }
     }
 }
@@ -119,18 +119,18 @@ internal fun DuelManager.eliminate(duel: Duel, uuid: UUID, reason: EndReason, le
         if (duel.settings.stakes.takesLoot && killer != null) {
             val loot = DuelStakes.collectLoot(p)
             state().holdLoot(killer.uuid, loot)
-            p.sendMessage(DuelText.error("${killer.name} gets your ${loot.size} stack${if (loot.size == 1) "" else "s"} after the duel."))
+            p.sendSystemMessage(DuelText.error("${killer.name} gets your ${loot.size} stack${if (loot.size == 1) "" else "s"} after the duel."))
         }
         freeze(p, false)
-        p.extinguish()
+        p.clearFire()
         p.health = p.maxHealth
         if (!leaving) {
             // Watch the rest of the fight. Saved first, so a crash still puts them back in survival.
-            state().setSpectator(uuid, SpectatorReturn(victim.returnPoint, GameMode.SURVIVAL))
-            p.changeGameMode(GameMode.SPECTATOR)
-            DuelText.title(p, Text.literal("ELIMINATED").formatted(Formatting.RED, Formatting.BOLD),
-                Text.literal(if (killer != null) "by ${killer.name} · watching until the end" else "watching until the end").formatted(Formatting.GRAY), stay = 50)
-            DuelText.sound(p, SoundEvents.ENTITY_WITHER_DEATH, 1.2f, 0.4f)
+            state().setSpectator(uuid, SpectatorReturn(victim.returnPoint, GameType.SURVIVAL))
+            p.setGameMode(GameType.SPECTATOR)
+            DuelText.title(p, Component.literal("ELIMINATED").withStyle(ChatFormatting.RED, ChatFormatting.BOLD),
+                Component.literal(if (killer != null) "by ${killer.name} · watching until the end" else "watching until the end").withStyle(ChatFormatting.GRAY), stay = 50)
+            DuelText.sound(p, SoundEvents.WITHER_DEATH, 1.2f, 0.4f)
         }
     }
     if (killer != null && config.killRewardsEnabled) rewardKill(duel, killer)
@@ -142,17 +142,17 @@ internal fun DuelManager.eliminate(duel: Duel, uuid: UUID, reason: EndReason, le
         EndReason.POPPED_OUT -> "popped out" + (killer?.let { " (${it.name})" } ?: "")
         else -> "was eliminated" + (killer?.let { " by ${it.name}" } ?: "")
     }
-    tellDuel(duel, DuelText.prefixed(Text.literal("☠ ${victim.name} $how  ").formatted(Formatting.RED)
-        .append(Text.literal("${duel.alive(0).size}").formatted(Formatting.BLUE, Formatting.BOLD))
-        .append(Text.literal(" vs ").formatted(Formatting.GRAY))
-        .append(Text.literal("${duel.alive(1).size}").formatted(Formatting.RED, Formatting.BOLD))))
+    tellDuel(duel, DuelText.prefixed(Component.literal("☠ ${victim.name} $how  ").withStyle(ChatFormatting.RED)
+        .append(Component.literal("${duel.alive(0).size}").withStyle(ChatFormatting.BLUE, ChatFormatting.BOLD))
+        .append(Component.literal(" vs ").withStyle(ChatFormatting.GRAY))
+        .append(Component.literal("${duel.alive(1).size}").withStyle(ChatFormatting.RED, ChatFormatting.BOLD))))
 }
 
 /** Eliminated players watching their team duel go back to survival (their saved spectator record is cleared). */
-internal fun DuelManager.leaveEliminatedSpectating(player: ServerPlayerEntity) {
+internal fun DuelManager.leaveEliminatedSpectating(player: ServerPlayer) {
     if (state().spectators[player.uuid] == null) return
-    player.setCameraEntity(player)
-    player.changeGameMode(GameMode.SURVIVAL)
+    player.setCamera(player)
+    player.setGameMode(GameType.SURVIVAL)
     state().clearSpectator(player.uuid)
 }
 
@@ -168,9 +168,9 @@ internal fun DuelManager.rewardKill(duel: Duel, killer: Participant) {
     if (repair > 0) {
         for (slot in listOf(EquipmentSlot.HEAD, EquipmentSlot.CHEST,
             EquipmentSlot.LEGS, EquipmentSlot.FEET)) {
-            val stack = p.getEquippedStack(slot)
-            if (!stack.isDamageable || stack.damage <= 0) continue
-            stack.damage = (stack.damage - stack.maxDamage * repair / 100).coerceAtLeast(0)
+            val stack = p.getItemBySlot(slot)
+            if (!stack.isDamageableItem || stack.damageValue <= 0) continue
+            stack.damageValue = (stack.damageValue - stack.maxDamage * repair / 100).coerceAtLeast(0)
             repaired = true
         }
     }
@@ -185,14 +185,14 @@ internal fun DuelManager.rewardKill(duel: Duel, killer: Participant) {
     if (refund > 0) {
         killer.eaten[apples] = eaten - refund
         val stack = ItemStack(Items.GOLDEN_APPLE, refund)
-        p.inventory.insertStack(stack)
+        p.inventory.add(stack)
         if (!stack.isEmpty) state().addSpoils(p.uuid, listOf(stack))
-        p.currentScreenHandler.sendContentUpdates()
+        p.containerMenu.broadcastChanges()
     }
     if (repaired || refund > 0) {
         val parts = listOfNotNull(if (repaired) "armor repaired $repair%" else null,
             if (refund > 0) "+$refund golden apple${if (refund == 1) "" else "s"} back" else null)
-        p.sendMessage(DuelText.prefixed(Text.literal("Kill reward: ${parts.joinToString(", ")}").formatted(Formatting.GREEN)), true)
+        p.sendSystemMessage(DuelText.prefixed(Component.literal("Kill reward: ${parts.joinToString(", ")}").withStyle(ChatFormatting.GREEN)), true)
     }
 }
 
@@ -204,11 +204,11 @@ internal fun DuelManager.lastStand(duel: Duel) {
         if (alive.size != 1 || duel.alive(1 - t).size < config.lastStandMinOpponents.coerceAtLeast(1)) continue
         val part = alive[0]
         val p = player(part.uuid) ?: continue
-        p.addStatusEffect(StatusEffectInstance(StatusEffects.RESISTANCE,
+        p.addEffect(MobEffectInstance(MobEffects.RESISTANCE,
             50, (config.lastStandResistanceLevel - 1).coerceIn(0, 4), true, false, true))
         if (duel.lastStandTold.add(part.uuid)) {
-            p.sendMessage(DuelText.prefixed(Text.literal("Last stand! You get Resistance while you're outnumbered.").formatted(Formatting.GOLD, Formatting.BOLD)))
-            DuelText.sound(p, SoundEvents.ITEM_TOTEM_USE, 1.4f, 0.5f)
+            p.sendSystemMessage(DuelText.prefixed(Component.literal("Last stand! You get Resistance while you're outnumbered.").withStyle(ChatFormatting.GOLD, ChatFormatting.BOLD)))
+            DuelText.sound(p, SoundEvents.TOTEM_USE, 1.4f, 0.5f)
         }
     }
 }
@@ -270,7 +270,7 @@ internal fun DuelManager.endTeamDuel(duel: Duel, winnerTeam: Int?, reason: EndRe
         part.finalHealth = player.health
         snapshots[part.uuid] = InventorySnapshot.capture(player, viewers, now, part.pops, part.finalHealth)
         if (config.healOnEnd) heal(player)
-        if (config.clearEffectsOnEnd) player.clearStatusEffects()
+        if (config.clearEffectsOnEnd) player.removeAllEffects()
     }
 
     DuelStats.recordTeam(server, duel)
@@ -279,64 +279,64 @@ internal fun DuelManager.endTeamDuel(duel: Duel, winnerTeam: Int?, reason: EndRe
         val player = player(part.uuid) ?: continue
         when (winnerTeam) {
             null -> {
-                DuelText.title(player, Text.literal("DRAW").formatted(Formatting.GRAY, Formatting.BOLD), Text.literal(why).formatted(Formatting.GRAY),
+                DuelText.title(player, Component.literal("DRAW").withStyle(ChatFormatting.GRAY, ChatFormatting.BOLD), Component.literal(why).withStyle(ChatFormatting.GRAY),
                     stay = 50)
-                DuelText.sound(player, SoundEvents.BLOCK_NOTE_BLOCK_BASS, 1f)
+                DuelText.sound(player, SoundEvents.NOTE_BLOCK_BASS, 1f)
             }
             part.team -> {
-                DuelText.title(player, Text.literal("VICTORY").formatted(Formatting.GOLD, Formatting.BOLD),
-                    Text.literal(why).formatted(Formatting.YELLOW), stay = 50)
+                DuelText.title(player, Component.literal("VICTORY").withStyle(ChatFormatting.GOLD, ChatFormatting.BOLD),
+                    Component.literal(why).withStyle(ChatFormatting.YELLOW), stay = 50)
                 DuelText.sound(player, SoundEvents.UI_TOAST_CHALLENGE_COMPLETE, 1f, 0.6f)
             }
             else -> {
-                DuelText.title(player, Text.literal("DEFEAT").formatted(Formatting.RED, Formatting.BOLD),
-                    Text.literal(why).formatted(Formatting.GRAY), stay = 50)
-                DuelText.sound(player, SoundEvents.ENTITY_WITHER_DEATH, 1.2f, 0.4f)
+                DuelText.title(player, Component.literal("DEFEAT").withStyle(ChatFormatting.RED, ChatFormatting.BOLD),
+                    Component.literal(why).withStyle(ChatFormatting.GRAY), stay = 50)
+                DuelText.sound(player, SoundEvents.WITHER_DEATH, 1.2f, 0.4f)
             }
         }
-        buildTeamSummary(duel, part.uuid).forEach(player::sendMessage)
+        buildTeamSummary(duel, part.uuid).forEach(player::sendSystemMessage)
     }
     for (watcher in watchers) {
-        val headline = winnerTeam?.let { Text.literal("${duel.teamNames(it)} win").formatted(Formatting.GOLD, Formatting.BOLD) }
-            ?: Text.literal("DRAW").formatted(Formatting.GRAY, Formatting.BOLD)
-        DuelText.title(watcher, headline, Text.literal(why).formatted(Formatting.GRAY), stay = 50)
-        buildTeamSummary(duel, watcher.uuid).forEach(watcher::sendMessage)
+        val headline = winnerTeam?.let { Component.literal("${duel.teamNames(it)} win").withStyle(ChatFormatting.GOLD, ChatFormatting.BOLD) }
+            ?: Component.literal("DRAW").withStyle(ChatFormatting.GRAY, ChatFormatting.BOLD)
+        DuelText.title(watcher, headline, Component.literal(why).withStyle(ChatFormatting.GRAY), stay = 50)
+        buildTeamSummary(duel, watcher.uuid).forEach(watcher::sendSystemMessage)
     }
 
     applyTeamStakes(duel)
     broadcastTeamResult(duel)
 }
 
-internal fun DuelManager.buildTeamSummary(duel: Duel, viewer: UUID): List<Text> {
-    val out = ArrayList<Text>()
-    out += Text.literal("━━━━━━━━━ Team duel over ━━━━━━━━━").formatted(Formatting.GOLD)
+internal fun DuelManager.buildTeamSummary(duel: Duel, viewer: UUID): List<Component> {
+    val out = ArrayList<Component>()
+    out += Component.literal("━━━━━━━━━ Team duel over ━━━━━━━━━").withStyle(ChatFormatting.GOLD)
     val w = duel.winnerTeam
-    out += if (w == null) Text.literal(" Draw").formatted(Formatting.GRAY, Formatting.BOLD)
-        else Text.literal(" Winners: ").formatted(Formatting.GRAY).append(Text.literal(duel.teamNames(w)).formatted(Formatting.GREEN,
-            Formatting.BOLD))
-    out += Text.literal(" ${teamReason(duel)} · ${DuelText.formatTime(duel.fightTicks)}").formatted(Formatting.DARK_GRAY)
+    out += if (w == null) Component.literal(" Draw").withStyle(ChatFormatting.GRAY, ChatFormatting.BOLD)
+        else Component.literal(" Winners: ").withStyle(ChatFormatting.GRAY).append(Component.literal(duel.teamNames(w)).withStyle(ChatFormatting.GREEN,
+            ChatFormatting.BOLD))
+    out += Component.literal(" ${teamReason(duel)} · ${DuelText.formatTime(duel.fightTicks)}").withStyle(ChatFormatting.DARK_GRAY)
     for (t in 0..1) {
         for (p in duel.team(t)) {
             val killedBy = duel.kills.firstOrNull { it.first == p.uuid }?.second?.let { k -> duel.get(k)?.name }
-            val line = Text.literal(" ")
-                .append(Text.literal(p.name).formatted(if (t == 0) Formatting.BLUE else Formatting.RED, Formatting.BOLD).styled {
+            val line = Component.literal(" ")
+                .append(Component.literal(p.name).withStyle(if (t == 0) ChatFormatting.BLUE else ChatFormatting.RED, ChatFormatting.BOLD).withStyle {
                     it.withClickEvent(ClickEvent.RunCommand("/duel inventory ${p.name}"))
-                        .withHoverEvent(HoverEvent.ShowText(Text.literal("See what ${p.name} had left")))
+                        .withHoverEvent(HoverEvent.ShowText(Component.literal("See what ${p.name} had left")))
                 })
-                .append(Text.literal("  ${p.kills} kill${if (p.kills == 1) "" else "s"} · ${p.pops} pop${if (p.pops == 1) "" else "s"} · " +
-                    "${p.hits} hits · ${DuelText.hearts(p.damageDealt)} ❤ dealt").formatted(Formatting.GRAY))
-            if (p.eliminated) line.append(Text.literal(if (killedBy != null) "  ☠ $killedBy" else "  ☠").formatted(Formatting.DARK_RED))
+                .append(Component.literal("  ${p.kills} kill${if (p.kills == 1) "" else "s"} · ${p.pops} pop${if (p.pops == 1) "" else "s"} · " +
+                    "${p.hits} hits · ${DuelText.hearts(p.damageDealt)} ❤ dealt").withStyle(ChatFormatting.GRAY))
+            if (p.eliminated) line.append(Component.literal(if (killedBy != null) "  ☠ $killedBy" else "  ☠").withStyle(ChatFormatting.DARK_RED))
             out += line
         }
     }
     val me = duel.get(viewer)
     if (me != null) {
         val myKills = duel.kills.count { it.second == viewer }
-        if (duel.settings.stakes.takesLoot && myKills > 0) out += Text.literal(" Loot from your kills is yours now.").formatted(Formatting.GREEN)
-        if (duel.settings.stakes == Stakes.HARDCORE && me.eliminated && w != null) out += Text.literal(" ☠ You were eliminated in a hardcore duel.").formatted(Formatting.DARK_RED, Formatting.BOLD)
+        if (duel.settings.stakes.takesLoot && myKills > 0) out += Component.literal(" Loot from your kills is yours now.").withStyle(ChatFormatting.GREEN)
+        if (duel.settings.stakes == Stakes.HARDCORE && me.eliminated && w != null) out += Component.literal(" ☠ You were eliminated in a hardcore duel.").withStyle(ChatFormatting.DARK_RED, ChatFormatting.BOLD)
     }
-    out += Text.literal(" Click a name to see what they had left.").formatted(Formatting.DARK_GRAY)
-    out += Text.literal("━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━").formatted(Formatting.GOLD)
+    out += Component.literal(" Click a name to see what they had left.").withStyle(ChatFormatting.DARK_GRAY)
+    out += Component.literal("━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━").withStyle(ChatFormatting.GOLD)
     return out
 }
 
@@ -369,20 +369,20 @@ internal fun DuelManager.broadcastTeamResult(duel: Duel) {
     if (!DuelStats.counts(duel) || !announced(config.broadcastResults, duel)) return
     val w = duel.winnerTeam
     val size = "${duel.settings.teamSize}v${duel.settings.teamSize}"
-    val body = if (w == null) Text.literal("${duel.teamNames(0)} and ${duel.teamNames(1)} drew their $size team duel.").formatted(Formatting.YELLOW)
-    else Text.literal(duel.teamNames(w)).formatted(Formatting.GREEN, Formatting.BOLD)
-        .append(Text.literal(" defeated ").formatted(Formatting.YELLOW))
-        .append(Text.literal(duel.teamNames(1 - w)).formatted(Formatting.RED))
-        .append(Text.literal(" in a $size team duel!").formatted(Formatting.YELLOW))
-    val details = Text.literal(duel.settings.summary()).formatted(Formatting.GRAY)
-        .append(Text.literal("\n" + teamReason(duel)).formatted(Formatting.WHITE))
-        .append(Text.literal("\nDuration ${DuelText.formatTime(duel.fightTicks)}").formatted(Formatting.GRAY))
-    val text = DuelText.prefixed(body.styled { it.withHoverEvent(HoverEvent.ShowText(details)) })
-    server.playerManager.playerList.filter { !duel.has(it.uuid) }.forEach { it.sendMessage(text) }
+    val body = if (w == null) Component.literal("${duel.teamNames(0)} and ${duel.teamNames(1)} drew their $size team duel.").withStyle(ChatFormatting.YELLOW)
+    else Component.literal(duel.teamNames(w)).withStyle(ChatFormatting.GREEN, ChatFormatting.BOLD)
+        .append(Component.literal(" defeated ").withStyle(ChatFormatting.YELLOW))
+        .append(Component.literal(duel.teamNames(1 - w)).withStyle(ChatFormatting.RED))
+        .append(Component.literal(" in a $size team duel!").withStyle(ChatFormatting.YELLOW))
+    val details = Component.literal(duel.settings.summary()).withStyle(ChatFormatting.GRAY)
+        .append(Component.literal("\n" + teamReason(duel)).withStyle(ChatFormatting.WHITE))
+        .append(Component.literal("\nDuration ${DuelText.formatTime(duel.fightTicks)}").withStyle(ChatFormatting.GRAY))
+    val text = DuelText.prefixed(body.withStyle { it.withHoverEvent(HoverEvent.ShowText(details)) })
+    server.playerList.players.filter { !duel.has(it.uuid) }.forEach { it.sendSystemMessage(text) }
 }
 
 /** A team duelist left mid-fight: they're out, and the rest vote on calling it a draw (the fight pauses). */
-internal fun DuelManager.onTeamDisconnect(duel: Duel, player: ServerPlayerEntity) {
+internal fun DuelManager.onTeamDisconnect(duel: Duel, player: ServerPlayer) {
     val part = duel.get(player.uuid) ?: return
     part.online = false
     val wasAlive = !part.eliminated
@@ -399,19 +399,19 @@ internal fun DuelManager.startVote(duel: Duel) {
     if (voters.isEmpty()) return
     duel.vote = DrawVote(now + config.drawVoteSeconds.coerceAtLeast(5) * 20, voters)
     voters.forEach { uuid -> player(uuid)?.let { freeze(it, true) } }
-    val ask = DuelText.prefixed(Text.literal("A player left. Call it a draw? ").formatted(Formatting.YELLOW, Formatting.BOLD))
-        .append(DuelText.button("Vote draw", Formatting.GRAY, "/duel vote draw", "End the duel as a draw (wagers back, loot already won kept)"))
-        .append(Text.literal(" "))
-        .append(DuelText.button("Keep fighting", Formatting.GREEN, "/duel vote fight", "Carry on"))
-    voters.forEach { player(it)?.sendMessage(ask) }
-    tellDuel(duel, Text.literal("   The fight is paused for up to ${config.drawVoteSeconds}s while the players vote. More than half must vote draw.").formatted(Formatting.DARK_GRAY))
+    val ask = DuelText.prefixed(Component.literal("A player left. Call it a draw? ").withStyle(ChatFormatting.YELLOW, ChatFormatting.BOLD))
+        .append(DuelText.button("Vote draw", ChatFormatting.GRAY, "/duel vote draw", "End the duel as a draw (wagers back, loot already won kept)"))
+        .append(Component.literal(" "))
+        .append(DuelText.button("Keep fighting", ChatFormatting.GREEN, "/duel vote fight", "Carry on"))
+    voters.forEach { player(it)?.sendSystemMessage(ask) }
+    tellDuel(duel, Component.literal("   The fight is paused for up to ${config.drawVoteSeconds}s while the players vote. More than half must vote draw.").withStyle(ChatFormatting.DARK_GRAY))
 }
 
 /** `/duel vote draw|fight`. */
-fun DuelManager.vote(player: ServerPlayerEntity, draw: Boolean) {
-    val duel = duelByPlayer[player.uuid] ?: return player.sendMessage(DuelText.error("You're not in a duel."))
-    val vote = duel.vote ?: return player.sendMessage(DuelText.error("There's no vote right now."))
-    if (player.uuid !in vote.voters) return player.sendMessage(DuelText.error("Only players still in the fight can vote."))
+fun DuelManager.vote(player: ServerPlayer, draw: Boolean) {
+    val duel = duelByPlayer[player.uuid] ?: return player.sendSystemMessage(DuelText.error("You're not in a duel."))
+    val vote = duel.vote ?: return player.sendSystemMessage(DuelText.error("There's no vote right now."))
+    if (player.uuid !in vote.voters) return player.sendSystemMessage(DuelText.error("Only players still in the fight can vote."))
     vote.draw.remove(player.uuid); vote.fight.remove(player.uuid)
     if (draw) vote.draw += player.uuid else vote.fight += player.uuid
     tellDuel(duel, DuelText.info("${player.name.string} voted ${if (draw) "draw" else "keep fighting"} (${vote.draw.size} draw · ${vote.fight.size} fight)."))
@@ -428,7 +428,7 @@ internal fun DuelManager.tickVote(duel: Duel, vote: DrawVote) {
         draws * 2 > voters.size -> endTeamDuel(duel, null, EndReason.VOTE_DRAW)
         fights * 2 >= voters.size || draws + fights >= voters.size || now >= vote.endsTick -> resumeFight(duel)
         (vote.endsTick - now) % 20 == 0 -> voters.forEach {
-            player(it)?.sendMessage(Text.literal("⏸ Draw vote: ${(vote.endsTick - now) / 20}s · $draws draw · $fights fight").formatted(Formatting.YELLOW), true)
+            player(it)?.sendSystemMessage(Component.literal("⏸ Draw vote: ${(vote.endsTick - now) / 20}s · $draws draw · $fights fight").withStyle(ChatFormatting.YELLOW), true)
         }
     }
 }

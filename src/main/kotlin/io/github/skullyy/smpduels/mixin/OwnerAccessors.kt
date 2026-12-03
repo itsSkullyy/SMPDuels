@@ -1,9 +1,9 @@
 package io.github.skullyy.smpduels.mixin
 
-import net.minecraft.entity.Entity
-import net.minecraft.entity.ItemEntity
-import net.minecraft.entity.LazyEntityReference
-import net.minecraft.entity.projectile.ProjectileEntity
+import net.minecraft.world.entity.Entity
+import net.minecraft.world.entity.item.ItemEntity
+import net.minecraft.world.entity.EntityReference
+import net.minecraft.world.entity.projectile.Projectile
 import org.spongepowered.asm.mixin.Mixin
 import org.spongepowered.asm.mixin.gen.Accessor
 
@@ -11,12 +11,12 @@ import org.spongepowered.asm.mixin.gen.Accessor
 @Mixin(ItemEntity::class)
 interface ItemEntityThrowerAccessor {
     @Accessor("thrower")
-    fun smpduelsGetThrower(): LazyEntityReference<Entity>?
+    fun smpduelsGetThrower(): EntityReference<Entity>?
 }
 
 /** Who fired a projectile (e.g. a trident), even if they are offline. */
-@Mixin(ProjectileEntity::class)
+@Mixin(Projectile::class)
 interface ProjectileOwnerAccessor {
     @Accessor("owner")
-    fun smpduelsGetOwnerRef(): LazyEntityReference<Entity>?
+    fun smpduelsGetOwnerRef(): EntityReference<Entity>?
 }

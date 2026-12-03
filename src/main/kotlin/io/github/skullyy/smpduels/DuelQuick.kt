@@ -10,13 +10,13 @@ import io.github.skullyy.smpduels.model.WinCondition
 import io.github.skullyy.smpduels.wild.WildManager
 import java.util.UUID
 import kotlin.math.abs
-import net.minecraft.entity.boss.BossBar
-import net.minecraft.entity.boss.ServerBossBar
+import net.minecraft.world.BossEvent
+import net.minecraft.server.level.ServerBossEvent
 import net.minecraft.server.MinecraftServer
-import net.minecraft.server.network.ServerPlayerEntity
-import net.minecraft.sound.SoundEvents
-import net.minecraft.text.Text
-import net.minecraft.util.Formatting
+import net.minecraft.server.level.ServerPlayer
+import net.minecraft.sounds.SoundEvents
+import net.minecraft.network.chat.Component
+import net.minecraft.ChatFormatting
 
 /**
  * `/duel quick`: the quick wild queue. Join, get matched with the next player looking for a fight, look at their kit
@@ -28,25 +28,25 @@ import net.minecraft.util.Formatting
  */
 object DuelQuick {
     private class Entry(val uuid: UUID, var joinedTick: Int) {
-        val bar = ServerBossBar(Text.literal("Quick wild duel"), BossBar.Color.BLUE, BossBar.Style.PROGRESS)
+        val bar = ServerBossEvent(UUID.randomUUID(), Component.literal("Quick wild duel"), BossEvent.BossBarColor.BLUE, BossEvent.BossBarOverlay.PROGRESS)
     }
 
     private lateinit var server: MinecraftServer
     private val config get() = Duels.config
-    private val now get() = server.ticks
+    private val now get() = server.tickCount
     private val entries = ArrayList<Entry>()
     private val cooldownUntil = HashMap<UUID, Int>()
     private var lastAnnounce = -100_000
 
     fun init(server: MinecraftServer) {
         this.server = server
-        entries.forEach { it.bar.clearPlayers() }
+        entries.forEach { it.bar.removeAllPlayers() }
         entries.clear()
         cooldownUntil.clear()
         lastAnnounce = -100_000
     }
 
-    private fun player(uuid: UUID) = server.playerManager.getPlayer(uuid)
+    private fun player(uuid: UUID) = server.playerList.getPlayer(uuid)
     fun isQueued(uuid: UUID): Boolean = this::server.isInitialized && entries.any { it.uuid == uuid }
 
     fun settings(): DuelSettings = DuelSettings(
@@ -59,7 +59,7 @@ object DuelQuick {
     )
 
     /** `/duel quick`: join (or, if already queued, show where you are). */
-    fun join(player: ServerPlayerEntity) {
+    fun join(player: ServerPlayer) {
         if (isQueued(player.uuid)) return status(player)
         val problem = when {
             !config.quickEnabled -> "Quick duels are disabled on this server."
@@ -68,53 +68,53 @@ object DuelQuick {
             (cooldownUntil[player.uuid] ?: 0) > now -> "You left a quick duel just now; you can queue again in ${((cooldownUntil[player.uuid]!! - now) + 19) / 20}s."
             else -> DuelManager.ineligibleReason(player, false)?.let { "You can't duel right now: $it." }
         }
-        if (problem != null) return player.sendMessage(DuelText.error(problem))
+        if (problem != null) return player.sendSystemMessage(DuelText.error(problem))
         val entry = Entry(player.uuid, now)
         entries += entry
         entry.bar.addPlayer(player)
         val s = settings()
-        player.sendMessage(DuelText.prefixed(Text.literal("You're in the quick wild duel queue. ").formatted(Formatting.AQUA, Formatting.BOLD))
-            .append(DuelText.button("Leave", Formatting.RED, "/duel leave", "Leave the queue")))
-        player.sendMessage(Text.literal("   ${s.winCondition.label} · Keep inventories · ${if (s.timeLimitMinutes > 0) "${s.timeLimitMinutes} min" else "no time limit"} · " +
-            "you can keep playing until someone's found.").formatted(Formatting.GRAY))
-        DuelText.sound(player, SoundEvents.BLOCK_NOTE_BLOCK_CHIME, 1.4f)
+        player.sendSystemMessage(DuelText.prefixed(Component.literal("You're in the quick wild duel queue. ").withStyle(ChatFormatting.AQUA, ChatFormatting.BOLD))
+            .append(DuelText.button("Leave", ChatFormatting.RED, "/duel leave", "Leave the queue")))
+        player.sendSystemMessage(Component.literal("   ${s.winCondition.label} · Keep inventories · ${if (s.timeLimitMinutes > 0) "${s.timeLimitMinutes} min" else "no time limit"} · " +
+            "you can keep playing until someone's found.").withStyle(ChatFormatting.GRAY))
+        DuelText.sound(player, SoundEvents.NOTE_BLOCK_CHIME, 1.4f)
         refreshBars()
         if (entries.size == 1) announce(player)
         match()
     }
 
-    fun leave(player: ServerPlayerEntity) {
-        val e = entries.firstOrNull { it.uuid == player.uuid } ?: return player.sendMessage(DuelText.error("You're not in the quick duel queue."))
+    fun leave(player: ServerPlayer) {
+        val e = entries.firstOrNull { it.uuid == player.uuid } ?: return player.sendSystemMessage(DuelText.error("You're not in the quick duel queue."))
         remove(e)
-        player.sendMessage(DuelText.info("You left the quick duel queue."))
+        player.sendSystemMessage(DuelText.info("You left the quick duel queue."))
     }
 
-    private fun status(player: ServerPlayerEntity) {
+    private fun status(player: ServerPlayer) {
         val e = entries.firstOrNull { it.uuid == player.uuid } ?: return
-        player.sendMessage(DuelText.info("Still looking for an opponent (${DuelText.formatTime(now - e.joinedTick)}, ${entries.size} waiting). ")
-            .append(DuelText.button("Leave", Formatting.RED, "/duel leave", "Leave the queue")))
+        player.sendSystemMessage(DuelText.info("Still looking for an opponent (${DuelText.formatTime(now - e.joinedTick)}, ${entries.size} waiting). ")
+            .append(DuelText.button("Leave", ChatFormatting.RED, "/duel leave", "Leave the queue")))
     }
 
     private fun remove(e: Entry) {
         entries.remove(e)
-        e.bar.clearPlayers()
+        e.bar.removeAllPlayers()
         refreshBars()
     }
 
     /** "⚡ Skullyy wants a quick wild duel! [Fight]" to everyone else, at most every quickAnnounceCooldownSeconds. */
-    private fun announce(player: ServerPlayerEntity) {
+    private fun announce(player: ServerPlayer) {
         if (!config.quickAnnounce || now - lastAnnounce < config.quickAnnounceCooldownSeconds * 20) return
         lastAnnounce = now
-        val text = DuelText.prefixed(Text.literal("⚡ ${player.name.string} wants a quick wild duel! ").formatted(Formatting.AQUA))
-            .append(DuelText.button("Fight", Formatting.GREEN, "/duel quick", "Join the quick duel queue"))
-        server.playerManager.playerList.filter { it.uuid != player.uuid }.forEach { it.sendMessage(text) }
+        val text = DuelText.prefixed(Component.literal("⚡ ${player.name.string} wants a quick wild duel! ").withStyle(ChatFormatting.AQUA))
+            .append(DuelText.button("Fight", ChatFormatting.GREEN, "/duel quick", "Join the quick duel queue"))
+        server.playerList.players.filter { it.uuid != player.uuid }.forEach { it.sendSystemMessage(text) }
     }
 
     private fun refreshBars() {
         for (e in entries) {
-            e.bar.name = Text.literal("⚡ Quick wild duel · looking for an opponent · ${DuelText.formatTime(now - e.joinedTick)}" +
-                (if (entries.size > 1) " · ${entries.size} waiting" else "")).formatted(Formatting.AQUA)
-            e.bar.percent = 1f
+            e.bar.name = Component.literal("⚡ Quick wild duel · looking for an opponent · ${DuelText.formatTime(now - e.joinedTick)}" +
+                (if (entries.size > 1) " · ${entries.size} waiting" else "")).withStyle(ChatFormatting.AQUA)
+            e.bar.progress = 1f
         }
     }
 
@@ -142,9 +142,9 @@ object DuelQuick {
         remove(second)
         for (p in listOf(a, b)) {
             val other = if (p === a) b else a
-            DuelText.title(p, Text.literal("Opponent found!").formatted(Formatting.GOLD, Formatting.BOLD),
-                Text.literal("vs ${other.name.string}").formatted(Formatting.YELLOW), stay = 30)
-            DuelText.sound(p, SoundEvents.BLOCK_NOTE_BLOCK_PLING, 1.6f)
+            DuelText.title(p, Component.literal("Opponent found!").withStyle(ChatFormatting.GOLD, ChatFormatting.BOLD),
+                Component.literal("vs ${other.name.string}").withStyle(ChatFormatting.YELLOW), stay = 30)
+            DuelText.sound(p, SoundEvents.NOTE_BLOCK_PLING, 1.6f)
         }
         val matchup = Matchup(listOf(Member(a.uuid, a.name.string, 0), Member(b.uuid, b.name.string, 1)), settings(), now, quick = true)
         DuelManager.startMatchup(matchup)
@@ -165,13 +165,13 @@ object DuelQuick {
             val e = Entry(m.uuid, now - 20 * 60) // waited long already: front of the queue
             entries.add(0, e)
             e.bar.addPlayer(p)
-            p.sendMessage(DuelText.info(if (serverFault) "You're back in the quick duel queue." else "Your opponent didn't ready up. You're back at the front of the quick duel queue.")
-                .append(Text.literal(" ")).append(DuelText.button("Leave", Formatting.RED, "/duel leave", "Leave the queue")))
+            p.sendSystemMessage(DuelText.info(if (serverFault) "You're back in the quick duel queue." else "Your opponent didn't ready up. You're back at the front of the quick duel queue.")
+                .append(Component.literal(" ")).append(DuelText.button("Leave", ChatFormatting.RED, "/duel leave", "Leave the queue")))
         }
         refreshBars()
     }
 
-    fun onDisconnect(player: ServerPlayerEntity) {
+    fun onDisconnect(player: ServerPlayer) {
         entries.firstOrNull { it.uuid == player.uuid }?.let(::remove)
     }
 
@@ -180,7 +180,7 @@ object DuelQuick {
         if (now % 20 != 0) return
         entries.filter { player(it.uuid) == null }.forEach(::remove)
         if (!config.quickEnabled) {
-            entries.toList().forEach { e -> player(e.uuid)?.sendMessage(DuelText.error("Quick duels were turned off.")); remove(e) }
+            entries.toList().forEach { e -> player(e.uuid)?.sendSystemMessage(DuelText.error("Quick duels were turned off.")); remove(e) }
             return
         }
         refreshBars()

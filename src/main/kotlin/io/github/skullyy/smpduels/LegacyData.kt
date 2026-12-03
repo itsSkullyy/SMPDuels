@@ -2,9 +2,10 @@ package io.github.skullyy.smpduels
 
 import java.nio.file.Files
 import java.nio.file.Path
+import io.github.skullyy.smpduels.data.DuelSavedState
 import net.fabricmc.loader.api.FabricLoader
 import net.minecraft.server.MinecraftServer
-import net.minecraft.util.WorldSavePath
+import net.minecraft.world.level.storage.LevelResource
 
 /**
  * The mod was called "untitled" before its first release. Servers that ran those builds have their files under the old
@@ -24,11 +25,14 @@ object LegacyData {
 
     /** World files. Runs on SERVER_STARTING, before the worlds (and the kit map dimension) are loaded. */
     fun moveWorldData(server: MinecraftServer) {
-        val world = server.getSavePath(WorldSavePath.ROOT)
+        val world = server.getWorldPath(LevelResource.ROOT)
         // Kits, stashes, kit maps, wild sites and the arena snapshot.
         move(world.resolve("$OLD_ID-duels"), world.resolve(Duels.MOD_ID))
-        // Stats, ratings, spoils, return points (saved data).
-        move(world.resolve("data").resolve("${OLD_ID}_duels.dat"), world.resolve("data").resolve("${Duels.MOD_ID}.dat"))
+        // Stats, ratings, spoils, return points (saved data). Since 26.1 saved data lives at data/<namespace>/<name>.dat.
+        val data = world.resolve("data")
+        val savedData = DuelSavedState.ID.withSuffix(".dat").resolveAgainst(data)
+        move(data.resolve("${Duels.MOD_ID}.dat"), savedData)
+        move(data.resolve("${OLD_ID}_duels.dat"), savedData)
         // The kit map dimension's chunks (copies are rebuilt from the templates anyway; this just saves the first paste).
         move(world.resolve("dimensions").resolve(OLD_ID).resolve("duel_maps"), world.resolve("dimensions").resolve(Duels.MOD_ID).resolve("duel_maps"))
     }

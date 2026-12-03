@@ -6,15 +6,15 @@ import io.github.skullyy.smpduels.data.DuelSavedState
 import io.github.skullyy.smpduels.model.Duel
 import io.github.skullyy.smpduels.model.Participant
 import java.util.UUID
-import net.minecraft.component.DataComponentTypes
-import net.minecraft.item.ItemStack
-import net.minecraft.item.Items
-import net.minecraft.screen.ScreenHandlerType
+import net.minecraft.core.component.DataComponents
+import net.minecraft.world.item.ItemStack
+import net.minecraft.world.item.Items
+import net.minecraft.world.inventory.MenuType
 import net.minecraft.server.MinecraftServer
-import net.minecraft.server.network.ServerPlayerEntity
-import net.minecraft.sound.SoundEvents
-import net.minecraft.text.Text
-import net.minecraft.util.Formatting
+import net.minecraft.server.level.ServerPlayer
+import net.minecraft.sounds.SoundEvents
+import net.minecraft.network.chat.Component
+import net.minecraft.ChatFormatting
 
 /**
  * POOL wagers (DuelConfig.teamWagerMode = POOL): after a team duel, the winning team drafts from everyone's wagers,
@@ -26,7 +26,7 @@ import net.minecraft.util.Formatting
 object DuelDraft {
     private lateinit var server: MinecraftServer
     private val config get() = Duels.config
-    private val now get() = server.ticks
+    private val now get() = server.tickCount
     private fun state() = DuelSavedState.get(server)
 
     private class Draft(val pickers: List<UUID>, val names: Map<UUID, String>, val owners: List<UUID>) {
@@ -57,11 +57,11 @@ object DuelDraft {
         if (pool(d).isEmpty()) return
         active += d
         val order = d.pickers.joinToString(" → ") { d.names[it] ?: "?" }
-        d.owners.forEach { player(it)?.sendMessage(DuelText.prefixed(Text.literal("Wager draft: $order take turns picking from the pool.").formatted(Formatting.GOLD))) }
+        d.owners.forEach { player(it)?.sendSystemMessage(DuelText.prefixed(Component.literal("Wager draft: $order take turns picking from the pool.").withStyle(ChatFormatting.GOLD))) }
         beginTurn(d)
     }
 
-    private fun player(uuid: UUID) = server.playerManager.getPlayer(uuid)
+    private fun player(uuid: UUID) = server.playerList.getPlayer(uuid)
 
     /** Everything still in the pool, as (owner, stack). The stacks are the escrow's own objects. */
     private fun pool(d: Draft): List<Pair<UUID, ItemStack>> =
@@ -70,7 +70,7 @@ object DuelDraft {
     /** A rough "how good is this": rarity, then enchantments, then stack size. */
     private fun value(stack: ItemStack): Int {
         val rarity = stack.rarity.ordinal
-        val enchants = stack.get(DataComponentTypes.ENCHANTMENTS)?.enchantmentEntries?.sumOf { it.intValue } ?: 0
+        val enchants = stack.get(DataComponents.ENCHANTMENTS)?.entrySet()?.sumOf { it.intValue } ?: 0
         return rarity * 1000 + enchants * 50 + stack.count
     }
 
@@ -79,9 +79,9 @@ object DuelDraft {
         d.deadline = now + config.draftPickSeconds.coerceAtLeast(5) * 20
         val p = player(d.picker)
         if (p == null) return autoPick(d)
-        p.sendMessage(DuelText.prefixed(Text.literal("Your pick! ").formatted(Formatting.GREEN, Formatting.BOLD))
-            .append(DuelText.button("Open the pool", Formatting.AQUA, "/duel draft", "Pick an item")))
-        DuelText.sound(p, SoundEvents.BLOCK_NOTE_BLOCK_PLING, 1.6f)
+        p.sendSystemMessage(DuelText.prefixed(Component.literal("Your pick! ").withStyle(ChatFormatting.GREEN, ChatFormatting.BOLD))
+            .append(DuelText.button("Open the pool", ChatFormatting.AQUA, "/duel draft", "Pick an item")))
+        DuelText.sound(p, SoundEvents.NOTE_BLOCK_PLING, 1.6f)
         open(p)
     }
 
@@ -90,11 +90,11 @@ object DuelDraft {
         val list = st.escrow[owner] ?: return
         if (!list.remove(stack)) return
         if (list.isEmpty()) st.escrow.remove(owner)
-        st.markDirty()
+        st.setDirty()
         val picker = d.picker
         DuelStakes.deliver(server, picker, listOf(stack), "from the wager draft")
-        val msg = DuelText.info("${d.names[picker]} picked ${stack.count}× ${stack.name.string}.")
-        d.owners.forEach { player(it)?.sendMessage(msg) }
+        val msg = DuelText.info("${d.names[picker]} picked ${stack.count}× ${stack.hoverName.string}.")
+        d.owners.forEach { player(it)?.sendSystemMessage(msg) }
         d.gui?.let { if (it.isOpen) it.close() }
         d.gui = null
         d.turn++
@@ -109,7 +109,7 @@ object DuelDraft {
     private fun finish(d: Draft) {
         active.remove(d)
         d.gui?.let { if (it.isOpen) it.close() }
-        d.owners.forEach { player(it)?.sendMessage(DuelText.info("The wager draft is done.")) }
+        d.owners.forEach { player(it)?.sendSystemMessage(DuelText.info("The wager draft is done.")) }
     }
 
     fun tick() {
@@ -118,31 +118,31 @@ object DuelDraft {
             if (pool(d).isEmpty()) { finish(d); continue }
             if (now >= d.deadline) autoPick(d)
             else if ((d.deadline - now) % 100 == 0) {
-                player(d.picker)?.sendMessage(Text.literal("⏳ Your draft pick: ${(d.deadline - now) / 20}s left (/duel draft)").formatted(Formatting.YELLOW), true)
+                player(d.picker)?.sendSystemMessage(Component.literal("⏳ Your draft pick: ${(d.deadline - now) / 20}s left (/duel draft)").withStyle(ChatFormatting.YELLOW), true)
             }
         }
     }
 
     /** `/duel draft`: the pool menu (only the current picker can take something). */
-    fun open(viewer: ServerPlayerEntity) {
-        val d = active.firstOrNull { viewer.uuid in it.owners } ?: return viewer.sendMessage(DuelText.error("You're not in a wager draft."))
-        val gui = SimpleGui(ScreenHandlerType.GENERIC_9X6, viewer, false)
+    fun open(viewer: ServerPlayer) {
+        val d = active.firstOrNull { viewer.uuid in it.owners } ?: return viewer.sendSystemMessage(DuelText.error("You're not in a wager draft."))
+        val gui = SimpleGui(MenuType.GENERIC_9x6, viewer, false)
         val mine = d.picker == viewer.uuid
-        gui.title = Text.literal(if (mine) "Your pick" else "Wager pool · ${d.names[d.picker]} is picking")
+        gui.title = Component.literal(if (mine) "Your pick" else "Wager pool · ${d.names[d.picker]} is picking")
         val pool = pool(d)
         pool.take(45).forEachIndexed { i, (owner, stack) ->
             val e = GuiElementBuilder.from(stack.copy())
-                .addLoreLine(Text.empty())
-                .addLoreLine(Text.literal("Wagered by ${d.names[owner]}").formatted(Formatting.DARK_GRAY))
-            if (mine) e.addLoreLine(Text.literal("Click to take").formatted(Formatting.GREEN))
-                .setCallback { _, _, _ -> if (d.picker == viewer.uuid) take(d, owner, stack) }
+                .addLoreLine(Component.empty())
+                .addLoreLine(Component.literal("Wagered by ${d.names[owner]}").withStyle(ChatFormatting.DARK_GRAY))
+            if (mine) e.addLoreLine(Component.literal("Click to take").withStyle(ChatFormatting.GREEN))
+                .setCallback { _, _, _, _ -> if (d.picker == viewer.uuid) take(d, owner, stack) }
             gui.setSlot(i, e)
         }
-        for (i in 45 until 54) gui.setSlot(i, GuiElementBuilder(Items.BLACK_STAINED_GLASS_PANE).hideTooltip())
+        for (i in 45 until 54) gui.setSlot(i, GuiElementBuilder(Items.STAINED_GLASS_PANE.black()).hideTooltip())
         gui.setSlot(49, GuiElementBuilder(Items.CLOCK)
-            .setName(Text.literal("${(d.deadline - now).coerceAtLeast(0) / 20}s to pick").formatted(Formatting.GOLD, Formatting.BOLD))
-            .addLoreLine(Text.literal("${pool.size} item${if (pool.size == 1) "" else "s"} left · order: ${d.pickers.joinToString(" → ") { d.names[it] ?: "?" }}").formatted(Formatting.GRAY))
-            .addLoreLine(Text.literal("Out of time: the best item left is picked for you.").formatted(Formatting.DARK_GRAY)))
+            .setName(Component.literal("${(d.deadline - now).coerceAtLeast(0) / 20}s to pick").withStyle(ChatFormatting.GOLD, ChatFormatting.BOLD))
+            .addLoreLine(Component.literal("${pool.size} item${if (pool.size == 1) "" else "s"} left · order: ${d.pickers.joinToString(" → ") { d.names[it] ?: "?" }}").withStyle(ChatFormatting.GRAY))
+            .addLoreLine(Component.literal("Out of time: the best item left is picked for you.").withStyle(ChatFormatting.DARK_GRAY)))
         if (mine) d.gui = gui
         gui.open()
     }

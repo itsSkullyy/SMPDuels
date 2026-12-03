@@ -14,17 +14,17 @@ import io.github.skullyy.smpduels.kit.KitQueue
 import io.github.skullyy.smpduels.wild.WildManager
 import java.util.function.Predicate
 import me.lucko.fabric.api.permissions.v0.Permissions
-import net.minecraft.command.CommandSource
-import net.minecraft.command.argument.BlockPosArgumentType
-import net.minecraft.command.argument.EntityArgumentType
-import net.minecraft.server.command.CommandManager.argument
-import net.minecraft.server.command.CommandManager.literal
-import net.minecraft.server.command.ServerCommandSource
-import net.minecraft.server.network.ServerPlayerEntity
-import net.minecraft.text.ClickEvent
-import net.minecraft.text.HoverEvent
-import net.minecraft.text.Text
-import net.minecraft.util.Formatting
+import net.minecraft.commands.SharedSuggestionProvider
+import net.minecraft.commands.arguments.coordinates.BlockPosArgument
+import net.minecraft.commands.arguments.EntityArgument
+import net.minecraft.commands.Commands.argument
+import net.minecraft.commands.Commands.literal
+import net.minecraft.commands.CommandSourceStack
+import net.minecraft.server.level.ServerPlayer
+import net.minecraft.network.chat.ClickEvent
+import net.minecraft.network.chat.HoverEvent
+import net.minecraft.network.chat.Component
+import net.minecraft.ChatFormatting
 
 /**
  * `/duel` and the optional shortcuts. Every player command has the node `smpduels.command.<name>` (everyone by
@@ -35,17 +35,17 @@ object DuelCommand {
     private const val OP_LEVEL = 2
     private val ADMIN_AREAS = listOf("arena", "map", "kit", "wild", "board", "end", "rating", "stats", "resume", "reload", "uninstall")
 
-    private fun perm(name: String): Predicate<ServerCommandSource> = Permissions.require("smpduels.command.$name", true)
-    private fun adminPerm(area: String): Predicate<ServerCommandSource> = Permissions.require("smpduels.admin.$area", OP_LEVEL)
-    private fun anyAdmin(source: ServerCommandSource) = ADMIN_AREAS.any { Permissions.check(source, "smpduels.admin.$it", OP_LEVEL) }
+    private fun perm(name: String): Predicate<CommandSourceStack> = Permissions.require("smpduels.command.$name", true)
+    private fun adminPerm(area: String): Predicate<CommandSourceStack> = Permissions.require("smpduels.admin.$area", OP_LEVEL)
+    private fun anyAdmin(source: CommandSourceStack) = ADMIN_AREAS.any { Permissions.check(source, "smpduels.admin.$it", OP_LEVEL) }
 
-    private fun cmd(name: String): LiteralArgumentBuilder<ServerCommandSource> = literal(name).requires(perm(name))
-    private fun admin(area: String, name: String = area): LiteralArgumentBuilder<ServerCommandSource> = literal(name).requires(adminPerm(area))
+    private fun cmd(name: String): LiteralArgumentBuilder<CommandSourceStack> = literal(name).requires(perm(name))
+    private fun admin(area: String, name: String = area): LiteralArgumentBuilder<CommandSourceStack> = literal(name).requires(adminPerm(area))
 
-    private fun str(ctx: CommandContext<ServerCommandSource>, name: String): String = StringArgumentType.getString(ctx, name)
-    private fun int(ctx: CommandContext<ServerCommandSource>, name: String): Int = IntegerArgumentType.getInteger(ctx, name)
+    private fun str(ctx: CommandContext<CommandSourceStack>, name: String): String = StringArgumentType.getString(ctx, name)
+    private fun int(ctx: CommandContext<CommandSourceStack>, name: String): Int = IntegerArgumentType.getInteger(ctx, name)
 
-    fun register(dispatcher: CommandDispatcher<ServerCommandSource>) {
+    fun register(dispatcher: CommandDispatcher<CommandSourceStack>) {
         val root = literal("duel")
             .executes(::help)
             .then(literal("help").executes(::help))
@@ -54,10 +54,10 @@ object DuelCommand {
         registerShortcuts(dispatcher, dispatcher.register(root))
     }
 
-    private fun playerCommands(): List<ArgumentBuilder<ServerCommandSource, *>> = listOf(
-        argument("target", EntityArgumentType.player())
+    private fun playerCommands(): List<ArgumentBuilder<CommandSourceStack, *>> = listOf(
+        argument("target", EntityArgument.player())
             .requires(perm("challenge"))
-            .executes { ctx -> run(ctx) { p -> DuelManager.openSetup(p, EntityArgumentType.getPlayer(ctx, "target")) } },
+            .executes { ctx -> run(ctx) { p -> DuelManager.openSetup(p, EntityArgument.getPlayer(ctx, "target")) } },
 
         // accept / decline / view cover both 1v1 requests and team duel invites
         cmd("accept")
@@ -80,8 +80,8 @@ object DuelCommand {
 
         cmd("team")
             .executes { run(it) { p -> DuelTeams.openSetup(p, null) } }
-            .then(argument("opponent", EntityArgumentType.player())
-                .executes { ctx -> run(ctx) { p -> DuelTeams.openSetup(p, EntityArgumentType.getPlayer(ctx, "opponent")) } }),
+            .then(argument("opponent", EntityArgument.player())
+                .executes { ctx -> run(ctx) { p -> DuelTeams.openSetup(p, EntityArgument.getPlayer(ctx, "opponent")) } }),
         cmd("quick").executes { run(it) { p -> DuelQuick.join(p) } },
         cmd("kits")
             .executes { run(it) { p -> KitQueue.openMenu(p) } }
@@ -98,15 +98,15 @@ object DuelCommand {
 
         cmd("spectate")
             .executes { run(it) { p -> DuelSpectate.openList(p) } }
-            .then(argument("player", EntityArgumentType.player())
-                .executes { ctx -> run(ctx) { p -> DuelSpectate.spectatePlayer(p, EntityArgumentType.getPlayer(ctx, "player")) } }),
+            .then(argument("player", EntityArgument.player())
+                .executes { ctx -> run(ctx) { p -> DuelSpectate.spectatePlayer(p, EntityArgument.getPlayer(ctx, "player")) } }),
         cmd("stats")
             .executes { run(it) { p -> DuelStats.showStats(p, null) } }
             .then(statsPlayerArg().executes { ctx -> run(ctx) { p -> DuelStats.showStats(p, str(ctx, "player")) } }),
         cmd("top")
             .executes { run(it) { p -> DuelStats.showTop(p, null) } }
             .then(argument("board", StringArgumentType.word())
-                .suggests { _, b -> CommandSource.suggestMatching(DuelStats.BoardKind.entries.map { it.id }, b) }
+                .suggests { _, b -> SharedSuggestionProvider.suggest(DuelStats.BoardKind.entries.map { it.id }, b) }
                 .executes { ctx -> run(ctx) { p -> DuelStats.showTop(p, str(ctx, "board")) } }),
         cmd("spoils").executes { run(it) { p -> DuelStakes.openSpoils(p) } },
 
@@ -119,21 +119,21 @@ object DuelCommand {
     )
 
     /** A 1v1 request from [name] wins over a team invite from them; with no name, whichever exists. */
-    private fun teamInviteFirst(player: ServerPlayerEntity, name: String?) =
+    private fun teamInviteFirst(player: ServerPlayer, name: String?) =
         DuelManager.findIncoming(player, name) == null && DuelTeams.hasInvite(player, name)
 
-    private fun accept(player: ServerPlayerEntity, name: String?, confirmed: Boolean = false, hardcore: Boolean = false) =
+    private fun accept(player: ServerPlayer, name: String?, confirmed: Boolean = false, hardcore: Boolean = false) =
         if (teamInviteFirst(player, name)) DuelTeams.accept(player, name, confirmed, hardcore)
         else DuelManager.accept(player, name, confirmed, hardcore)
 
-    private fun decline(player: ServerPlayerEntity, name: String?) =
+    private fun decline(player: ServerPlayer, name: String?) =
         if (teamInviteFirst(player, name)) DuelTeams.decline(player, name) else DuelManager.decline(player, name)
 
-    private fun view(player: ServerPlayerEntity, name: String?) =
+    private fun view(player: ServerPlayer, name: String?) =
         if (teamInviteFirst(player, name)) DuelTeams.view(player, name) else DuelManager.viewRequest(player, name)
 
     /** `/duel leave`: out of every queue the player is in, or stop spectating. */
-    private fun leave(player: ServerPlayerEntity) {
+    private fun leave(player: ServerPlayer) {
         var left = false
         if (DuelQuick.isQueued(player.uuid)) { DuelQuick.leave(player); left = true }
         if (KitQueue.isQueued(player.uuid)) { KitQueue.leave(player); left = true }
@@ -166,7 +166,7 @@ object DuelCommand {
                         .then(argument("height", IntegerArgumentType.integer(2, 128))
                             .executes { ctx -> run(ctx) { p -> ArenaManager.zoneCircle(p, int(ctx, "radius"), int(ctx, "height")) } })))
                 .then(literal("ceiling")
-                    .executes { run(it) { p -> ArenaManager.zoneCeiling(p, p.blockPos.y) } }
+                    .executes { run(it) { p -> ArenaManager.zoneCeiling(p, p.blockPosition().y) } }
                     .then(argument("y", IntegerArgumentType.integer(-64, 320))
                         .executes { ctx -> run(ctx) { p -> ArenaManager.zoneCeiling(p, int(ctx, "y")) } }))
                 .then(literal("clear").executes { run(it) { p -> ArenaManager.zoneClear(p) } })))
@@ -210,7 +210,7 @@ object DuelCommand {
             .executes { run(it) { p -> DuelBoards.list(p) } }
             .then(literal("list").executes { run(it) { p -> DuelBoards.list(p) } })
             .then(literal("place").then(argument("board", StringArgumentType.word())
-                .suggests { _, b -> CommandSource.suggestMatching(DuelBoards.kindIds(), b) }
+                .suggests { _, b -> SharedSuggestionProvider.suggest(DuelBoards.kindIds(), b) }
                 .executes { ctx -> run(ctx) { p -> DuelBoards.place(p, str(ctx, "board"), 10) } }
                 .then(argument("rows", IntegerArgumentType.integer(3, 15))
                     .executes { ctx -> run(ctx) { p -> DuelBoards.place(p, str(ctx, "board"), int(ctx, "rows")) } })))
@@ -220,7 +220,7 @@ object DuelCommand {
             .then(boardAction("podium") { p, id -> DuelBoards.togglePodium(p, id) })
             .then(literal("set").then(argument("id", IntegerArgumentType.integer(1))
                 .then(argument("setting", StringArgumentType.word())
-                    .suggests { _, b -> CommandSource.suggestMatching(DuelBoards.settingNames, b) }
+                    .suggests { _, b -> SharedSuggestionProvider.suggest(DuelBoards.settingNames, b) }
                     .executes { ctx -> run(ctx) { p -> DuelBoards.set(p, int(ctx, "id"), str(ctx, "setting"), "toggle") } }
                     .then(argument("value", StringArgumentType.greedyString())
                         .executes { ctx -> run(ctx) { p -> DuelBoards.set(p, int(ctx, "id"), str(ctx, "setting"), str(ctx, "value")) } }))))
@@ -228,13 +228,13 @@ object DuelCommand {
                 .then(argument("rows", IntegerArgumentType.integer(3, 15))
                     .executes { ctx -> run(ctx) { p -> DuelBoards.setRows(p, int(ctx, "id"), int(ctx, "rows")) } }))))
         .then(admin("end")
-            .then(argument("player", EntityArgumentType.player()).executes { ctx ->
-                val target = EntityArgumentType.getPlayer(ctx, "player")
+            .then(argument("player", EntityArgument.player()).executes { ctx ->
+                val target = EntityArgument.getPlayer(ctx, "player")
                 if (DuelManager.adminEnd(target)) {
-                    ctx.source.sendFeedback({ Text.literal("Ended ${target.name.string}'s duel as a draw.") }, true)
+                    ctx.source.sendSuccess({ Component.literal("Ended ${target.name.string}'s duel as a draw.") }, true)
                     1
                 } else {
-                    ctx.source.sendError(Text.literal("${target.name.string} isn't in a duel."))
+                    ctx.source.sendFailure(Component.literal("${target.name.string} isn't in a duel."))
                     0
                 }
             }))
@@ -242,31 +242,31 @@ object DuelCommand {
             .then(statsPlayerArg()
                 .executes { ctx -> run(ctx) { p -> DuelStats.adminRating(p, str(ctx, "player"), null) } }
                 .then(argument("ladder", StringArgumentType.word())
-                    .suggests { _, b -> CommandSource.suggestMatching(Ladder.entries.map { it.id }, b) }
+                    .suggests { _, b -> SharedSuggestionProvider.suggest(Ladder.entries.map { it.id }, b) }
                     .executes { ctx -> run(ctx) { p -> DuelStats.adminRating(p, str(ctx, "player"), str(ctx, "ladder")) } })))
         .then(admin("stats")
             .then(literal("reset").then(statsPlayerArg().executes { ctx ->
                 val name = str(ctx, "player")
                 val wiped = DuelStats.reset(ctx.source.server, name)
                 if (wiped != null) {
-                    ctx.source.sendFeedback({ Text.literal("Reset $wiped's duel stats.") }, true)
+                    ctx.source.sendSuccess({ Component.literal("Reset $wiped's duel stats.") }, true)
                     1
                 } else {
-                    ctx.source.sendError(Text.literal("$name has no duel stats."))
+                    ctx.source.sendFailure(Component.literal("$name has no duel stats."))
                     0
                 }
             })))
         .then(admin("resume").executes { run(it) { p -> DuelManager.resume(p) } })
         .then(admin("reload").executes { ctx ->
             Duels.config = DuelConfig.load()
-            ctx.source.sendFeedback({ Text.literal("Reloaded smpduels.json. Command shortcuts change after a restart.") }, true)
+            ctx.source.sendSuccess({ Component.literal("Reloaded smpduels.json. Command shortcuts change after a restart.") }, true)
             1
         })
         .then(admin("uninstall", "uninstall-check").executes { run(it) { p -> DuelManager.uninstallCheck(p) } })
 
     // Shortcuts: /spec, /kits, /spoils, /forfeit (config "commandShortcuts")
 
-    private fun registerShortcuts(dispatcher: CommandDispatcher<ServerCommandSource>, duel: LiteralCommandNode<ServerCommandSource>) {
+    private fun registerShortcuts(dispatcher: CommandDispatcher<CommandSourceStack>, duel: LiteralCommandNode<CommandSourceStack>) {
         for ((name, target) in Duels.config.commandShortcuts) {
             val node = duel.getChild(target)
             when {
@@ -286,38 +286,38 @@ object DuelCommand {
 
     // Argument helpers
 
-    private fun statNames(source: ServerCommandSource): List<String> =
-        (source.server.playerManager.playerNames.toList() + DuelStats.names(source.server)).distinct()
+    private fun statNames(source: CommandSourceStack): List<String> =
+        (source.server.playerList.playerNamesArray.toList() + DuelStats.names(source.server)).distinct()
 
     private fun statsPlayerArg() = argument("player", StringArgumentType.word())
-        .suggests { ctx, b -> CommandSource.suggestMatching(statNames(ctx.source), b) }
+        .suggests { ctx, b -> SharedSuggestionProvider.suggest(statNames(ctx.source), b) }
 
     private fun kitArg(all: Boolean = false) = argument("kit", StringArgumentType.word())
-        .suggests { _, b -> CommandSource.suggestMatching(if (all) Duels.config.kits.keys else KitManager.ids(), b) }
+        .suggests { _, b -> SharedSuggestionProvider.suggest(if (all) Duels.config.kits.keys else KitManager.ids(), b) }
 
     private fun kitList() = argument("kits", StringArgumentType.greedyString())
-        .suggests { _, b -> CommandSource.suggestMatching(Duels.config.kits.keys, b) }
+        .suggests { _, b -> SharedSuggestionProvider.suggest(Duels.config.kits.keys, b) }
 
-    private fun kits(ctx: CommandContext<ServerCommandSource>) = str(ctx, "kits").split(" ").filter { it.isNotBlank() }
+    private fun kits(ctx: CommandContext<CommandSourceStack>) = str(ctx, "kits").split(" ").filter { it.isNotBlank() }
 
     private fun nameArg(name: String = "player") = argument(name, StringArgumentType.word())
 
-    private fun boardAction(name: String, action: (ServerPlayerEntity, Int?) -> Unit) = literal(name)
+    private fun boardAction(name: String, action: (ServerPlayer, Int?) -> Unit) = literal(name)
         .executes { run(it) { p -> action(p, null) } }
         .then(argument("id", IntegerArgumentType.integer(1)).executes { ctx -> run(ctx) { p -> action(p, int(ctx, "id")) } })
 
     private fun mapCorner(name: String, index: Int) = literal(name)
-        .executes { run(it) { p -> KitMaps.adminCorner(p, index, p.blockPos) } }
-        .then(argument("pos", BlockPosArgumentType.blockPos())
-            .executes { ctx -> run(ctx) { p -> KitMaps.adminCorner(p, index, BlockPosArgumentType.getBlockPos(ctx, "pos")) } })
+        .executes { run(it) { p -> KitMaps.adminCorner(p, index, p.blockPosition()) } }
+        .then(argument("pos", BlockPosArgument.blockPos())
+            .executes { ctx -> run(ctx) { p -> KitMaps.adminCorner(p, index, BlockPosArgument.getBlockPos(ctx, "pos")) } })
 
     /** `/duel admin arena pos1 [x y z]`: a fight-area corner, at the given block or where the admin stands. */
     private fun arenaCorner(name: String, index: Int) = literal(name)
-        .executes { run(it) { p -> ArenaManager.setCorner(p, index, p.blockPos) } }
-        .then(argument("pos", BlockPosArgumentType.blockPos())
-            .executes { ctx -> run(ctx) { p -> ArenaManager.setCorner(p, index, BlockPosArgumentType.getBlockPos(ctx, "pos")) } })
+        .executes { run(it) { p -> ArenaManager.setCorner(p, index, p.blockPosition()) } }
+        .then(argument("pos", BlockPosArgument.blockPos())
+            .executes { ctx -> run(ctx) { p -> ArenaManager.setCorner(p, index, BlockPosArgument.getBlockPos(ctx, "pos")) } })
 
-    private fun help(ctx: CommandContext<ServerCommandSource>): Int {
+    private fun help(ctx: CommandContext<CommandSourceStack>): Int {
         val lines = listOf(
             "/duel <player>" to "Challenge someone (opens the duel menu)",
             "/duel accept | decline [player]" to "Answer a duel request or team invite",
@@ -335,23 +335,23 @@ object DuelCommand {
             "/duel spoils" to "Collect loot, wagers and moved items",
             "/duel toggle" to "Turn incoming requests on or off",
         )
-        ctx.source.sendFeedback({ DuelText.prefixed(Text.literal("SMP Duels").formatted(Formatting.GOLD, Formatting.BOLD)) }, false)
+        ctx.source.sendSuccess({ DuelText.prefixed(Component.literal("SMP Duels").withStyle(ChatFormatting.GOLD, ChatFormatting.BOLD)) }, false)
         for ((command, description) in lines) {
             val typed = command.substringBefore(" <").substringBefore(" [").substringBefore(" |") + " "
-            ctx.source.sendFeedback({
-                Text.literal("  $command").formatted(Formatting.YELLOW).styled {
-                    it.withClickEvent(ClickEvent.SuggestCommand(typed)).withHoverEvent(HoverEvent.ShowText(Text.literal("Click to type it")))
-                }.append(Text.literal(" - $description").formatted(Formatting.GRAY))
+            ctx.source.sendSuccess({
+                Component.literal("  $command").withStyle(ChatFormatting.YELLOW).withStyle {
+                    it.withClickEvent(ClickEvent.SuggestCommand(typed)).withHoverEvent(HoverEvent.ShowText(Component.literal("Click to type it")))
+                }.append(Component.literal(" - $description").withStyle(ChatFormatting.GRAY))
             }, false)
         }
         return 1
     }
 
     /** Runs [action] for a player; the console gets an error instead of an exception. */
-    private inline fun run(ctx: CommandContext<ServerCommandSource>, action: (ServerPlayerEntity) -> Unit): Int {
+    private inline fun run(ctx: CommandContext<CommandSourceStack>, action: (ServerPlayer) -> Unit): Int {
         val player = ctx.source.player
         if (player == null) {
-            ctx.source.sendError(Text.literal("Only players can use this."))
+            ctx.source.sendFailure(Component.literal("Only players can use this."))
             return 0
         }
         action(player)

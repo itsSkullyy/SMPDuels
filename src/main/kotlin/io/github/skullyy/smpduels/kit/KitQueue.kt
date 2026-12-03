@@ -18,15 +18,15 @@ import io.github.skullyy.smpduels.model.WinCondition
 import io.github.skullyy.smpduels.startMatchup
 import java.util.UUID
 import kotlin.math.abs
-import net.minecraft.entity.boss.BossBar
-import net.minecraft.entity.boss.ServerBossBar
-import net.minecraft.item.Items
-import net.minecraft.screen.ScreenHandlerType
+import net.minecraft.world.BossEvent
+import net.minecraft.server.level.ServerBossEvent
+import net.minecraft.world.item.Items
+import net.minecraft.world.inventory.MenuType
 import net.minecraft.server.MinecraftServer
-import net.minecraft.server.network.ServerPlayerEntity
-import net.minecraft.sound.SoundEvents
-import net.minecraft.text.Text
-import net.minecraft.util.Formatting
+import net.minecraft.server.level.ServerPlayer
+import net.minecraft.sounds.SoundEvents
+import net.minecraft.network.chat.Component
+import net.minecraft.ChatFormatting
 
 /**
  * The kit queues: per kit, a Ranked queue (real matchmaking on the kit's hidden rating) and an Unranked queue
@@ -38,21 +38,21 @@ import net.minecraft.util.Formatting
  */
 object KitQueue {
     private class Entry(val uuid: UUID, val kit: String, val ranked: Boolean, var joinedTick: Int) {
-        val bar = ServerBossBar(Text.empty(), BossBar.Color.PURPLE, BossBar.Style.PROGRESS)
+        val bar = ServerBossEvent(UUID.randomUUID(), Component.empty(), BossEvent.BossBarColor.PURPLE, BossEvent.BossBarOverlay.PROGRESS)
     }
 
     private lateinit var server: MinecraftServer
     private val config get() = Duels.config
-    private val now get() = server.ticks
+    private val now get() = server.tickCount
     private val entries = ArrayList<Entry>()
 
     fun init(server: MinecraftServer) {
         this.server = server
-        entries.forEach { it.bar.clearPlayers() }
+        entries.forEach { it.bar.removeAllPlayers() }
         entries.clear()
     }
 
-    private fun player(uuid: UUID) = server.playerManager.getPlayer(uuid)
+    private fun player(uuid: UUID) = server.playerList.getPlayer(uuid)
     fun isQueued(uuid: UUID): Boolean = this::server.isInitialized && entries.any { it.uuid == uuid }
     fun count(kit: String, ranked: Boolean) = entries.count { it.kit == kit && it.ranked == ranked }
 
@@ -75,36 +75,36 @@ object KitQueue {
         return DuelRanked.peek(stats, ladder(kit))?.mu ?: 1500.0
     }
 
-    fun join(player: ServerPlayerEntity, kit: String, ranked: Boolean) {
+    fun join(player: ServerPlayer, kit: String, ranked: Boolean) {
         val problem = when {
             !config.kitsEnabled -> "Kits are disabled on this server."
             kit !in KitManager.ids() -> "Unknown kit. Kits: ${KitManager.ids().joinToString()}"
             DuelManager.paused -> "Duels are paused by an admin right now."
             else -> KitMaps.unavailableReason(kit)
         }
-        if (problem != null) return player.sendMessage(DuelText.error(problem))
+        if (problem != null) return player.sendSystemMessage(DuelText.error(problem))
         entries.firstOrNull { it.uuid == player.uuid }?.let { remove(it) }
-        DuelManager.ineligibleReason(player, false)?.let { return player.sendMessage(DuelText.error("You can't duel right now: $it.")) }
+        DuelManager.ineligibleReason(player, false)?.let { return player.sendSystemMessage(DuelText.error("You can't duel right now: $it.")) }
         val e = Entry(player.uuid, kit, ranked, now)
         entries += e
         e.bar.addPlayer(player)
         refreshBars()
-        player.sendMessage(DuelText.prefixed(Text.literal("You're in the ${KitManager.name(kit)} ${if (ranked) "ranked" else "unranked"} queue. ").formatted(Formatting.LIGHT_PURPLE, Formatting.BOLD))
-            .append(DuelText.button("Leave", Formatting.RED, "/duel leave", "Leave the queue")))
-        player.sendMessage(Text.literal("   You can keep playing; your items are kept safe while you fight with the kit.").formatted(Formatting.DARK_GRAY))
-        DuelText.sound(player, SoundEvents.BLOCK_NOTE_BLOCK_CHIME, 1.2f)
+        player.sendSystemMessage(DuelText.prefixed(Component.literal("You're in the ${KitManager.name(kit)} ${if (ranked) "ranked" else "unranked"} queue. ").withStyle(ChatFormatting.LIGHT_PURPLE, ChatFormatting.BOLD))
+            .append(DuelText.button("Leave", ChatFormatting.RED, "/duel leave", "Leave the queue")))
+        player.sendSystemMessage(Component.literal("   You can keep playing; your items are kept safe while you fight with the kit.").withStyle(ChatFormatting.DARK_GRAY))
+        DuelText.sound(player, SoundEvents.NOTE_BLOCK_CHIME, 1.2f)
         match()
     }
 
-    fun leave(player: ServerPlayerEntity) {
-        val e = entries.firstOrNull { it.uuid == player.uuid } ?: return player.sendMessage(DuelText.error("You're not in a kit queue."))
+    fun leave(player: ServerPlayer) {
+        val e = entries.firstOrNull { it.uuid == player.uuid } ?: return player.sendSystemMessage(DuelText.error("You're not in a kit queue."))
         remove(e)
-        player.sendMessage(DuelText.info("You left the ${KitManager.name(e.kit)} queue."))
+        player.sendSystemMessage(DuelText.info("You left the ${KitManager.name(e.kit)} queue."))
     }
 
     private fun remove(e: Entry) {
         entries.remove(e)
-        e.bar.clearPlayers()
+        e.bar.removeAllPlayers()
     }
 
     private fun window(e: Entry): Double =
@@ -114,9 +114,9 @@ object KitQueue {
         for (e in entries) {
             val waited = DuelText.formatTime(now - e.joinedTick)
             val extra = if (e.ranked) " · looking within ±${window(e).toInt()}" else ""
-            e.bar.name = Text.literal("⚔ ${KitManager.name(e.kit)} · ${if (e.ranked) "Ranked" else "Unranked"} · $waited$extra · " +
-                "${count(e.kit, e.ranked)} queued").formatted(Formatting.LIGHT_PURPLE)
-            e.bar.percent = 1f
+            e.bar.name = Component.literal("⚔ ${KitManager.name(e.kit)} · ${if (e.ranked) "Ranked" else "Unranked"} · $waited$extra · " +
+                "${count(e.kit, e.ranked)} queued").withStyle(ChatFormatting.LIGHT_PURPLE)
+            e.bar.progress = 1f
         }
     }
 
@@ -136,10 +136,10 @@ object KitQueue {
             val sameDay = ranked && DuelRanked.pairCooldownMs(server, a.uuid, b.uuid) > 0
             for (p in listOf(a, b)) {
                 val other = if (p === a) b else a
-                DuelText.title(p, Text.literal("Opponent found!").formatted(Formatting.GOLD, Formatting.BOLD),
-                    Text.literal("${KitManager.name(kit)} vs ${other.name.string}").formatted(Formatting.YELLOW), stay = 30)
-                DuelText.sound(p, SoundEvents.BLOCK_NOTE_BLOCK_PLING, 1.6f)
-                if (sameDay) p.sendMessage(DuelText.info("You two already had a rated duel today, so this one is unrated."))
+                DuelText.title(p, Component.literal("Opponent found!").withStyle(ChatFormatting.GOLD, ChatFormatting.BOLD),
+                    Component.literal("${KitManager.name(kit)} vs ${other.name.string}").withStyle(ChatFormatting.YELLOW), stay = 30)
+                DuelText.sound(p, SoundEvents.NOTE_BLOCK_PLING, 1.6f)
+                if (sameDay) p.sendSystemMessage(DuelText.info("You two already had a rated duel today, so this one is unrated."))
             }
             val matchup = Matchup(listOf(Member(a.uuid, a.name.string, 0), Member(b.uuid, b.name.string, 1)), settings(kit, ranked), now,
                 kitQueue = "$kit:${if (ranked) "ranked" else "unranked"}")
@@ -173,13 +173,13 @@ object KitQueue {
             val e = Entry(m.uuid, kit, mode == "ranked", now - 20 * 60)
             entries.add(0, e)
             e.bar.addPlayer(p)
-            p.sendMessage(DuelText.info("You're back at the front of the ${KitManager.name(kit)} queue. ")
-                .append(DuelText.button("Leave", Formatting.RED, "/duel leave", "Leave the queue")))
+            p.sendSystemMessage(DuelText.info("You're back at the front of the ${KitManager.name(kit)} queue. ")
+                .append(DuelText.button("Leave", ChatFormatting.RED, "/duel leave", "Leave the queue")))
         }
         refreshBars()
     }
 
-    fun onDisconnect(player: ServerPlayerEntity) {
+    fun onDisconnect(player: ServerPlayer) {
         entries.firstOrNull { it.uuid == player.uuid }?.let(::remove)
     }
 
@@ -192,13 +192,13 @@ object KitQueue {
 
     // /duel kits
 
-    fun openMenu(player: ServerPlayerEntity) {
-        if (!config.kitsEnabled || KitManager.ids().isEmpty()) return player.sendMessage(DuelText.error("Kits are disabled on this server."))
-        val gui = SimpleGui(ScreenHandlerType.GENERIC_9X5, player, false)
-        gui.title = Text.literal("Kit duels")
+    fun openMenu(player: ServerPlayer) {
+        if (!config.kitsEnabled || KitManager.ids().isEmpty()) return player.sendSystemMessage(DuelText.error("Kits are disabled on this server."))
+        val gui = SimpleGui(MenuType.GENERIC_9x5, player, false)
+        gui.title = Component.literal("Kit duels")
         lateinit var render: () -> Unit
         render = {
-            for (i in 0 until gui.size) gui.setSlot(i, GuiElementBuilder(Items.GRAY_STAINED_GLASS_PANE).hideTooltip())
+            for (i in 0 until gui.size) gui.setSlot(i, GuiElementBuilder(Items.STAINED_GLASS_PANE.gray()).hideTooltip())
             val stats = DuelSavedState.get(server).stats[player.uuid]
             KitManager.ids().take(4).forEachIndexed { row, kit ->
                 val base = row * 9
@@ -206,21 +206,21 @@ object KitQueue {
                 val games = stats?.let { DuelRanked.peek(it, ladder(kit))?.games } ?: 0
                 val unavailable = KitMaps.unavailableReason(kit)
                 gui.setSlot(base, GuiElementBuilder(KitManager.icon(kit))
-                    .setName(Text.literal(KitManager.name(kit)).formatted(Formatting.GOLD, Formatting.BOLD))
-                    .addLoreLine(if (tier != null) Text.literal("Your tier: ").formatted(Formatting.GRAY).append(tier.text())
-                        else Text.literal("Unranked ($games/${config.placementMatches} placement duels)").formatted(Formatting.DARK_GRAY))
-                    .addLoreLine(Text.literal("${count(kit, true)} in ranked · ${count(kit, false)} in unranked").formatted(Formatting.GRAY))
-                    .apply { if (unavailable != null) addLoreLine(Text.literal(unavailable).formatted(Formatting.RED)) })
+                    .setName(Component.literal(KitManager.name(kit)).withStyle(ChatFormatting.GOLD, ChatFormatting.BOLD))
+                    .addLoreLine(if (tier != null) Component.literal("Your tier: ").withStyle(ChatFormatting.GRAY).append(tier.text())
+                        else Component.literal("Unranked ($games/${config.placementMatches} placement duels)").withStyle(ChatFormatting.DARK_GRAY))
+                    .addLoreLine(Component.literal("${count(kit, true)} in ranked · ${count(kit, false)} in unranked").withStyle(ChatFormatting.GRAY))
+                    .apply { if (unavailable != null) addLoreLine(Component.literal(unavailable).withStyle(ChatFormatting.RED)) })
                 val queued = entries.firstOrNull { it.uuid == player.uuid }
                 fun queueButton(slot: Int, ranked: Boolean) {
                     val here = queued != null && queued.kit == kit && queued.ranked == ranked
                     val item = GuiElementBuilder(if (ranked) Items.DIAMOND else Items.IRON_INGOT)
-                        .setName(Text.literal(if (here) "In queue ✔ (click to leave)" else if (ranked) "Ranked queue" else "Unranked queue")
-                            .formatted(if (ranked) Formatting.AQUA else Formatting.WHITE, Formatting.BOLD))
-                        .addLoreLine(Text.literal(if (ranked) "Matched by your ${KitManager.name(kit)} rating; changes tiers." else "First come, first served; never changes tiers.").formatted(Formatting.GRAY))
-                        .addLoreLine(Text.literal("${count(kit, ranked)} waiting").formatted(Formatting.DARK_GRAY))
+                        .setName(Component.literal(if (here) "In queue ✔ (click to leave)" else if (ranked) "Ranked queue" else "Unranked queue")
+                            .withStyle(if (ranked) ChatFormatting.AQUA else ChatFormatting.WHITE, ChatFormatting.BOLD))
+                        .addLoreLine(Component.literal(if (ranked) "Matched by your ${KitManager.name(kit)} rating; changes tiers." else "First come, first served; never changes tiers.").withStyle(ChatFormatting.GRAY))
+                        .addLoreLine(Component.literal("${count(kit, ranked)} waiting").withStyle(ChatFormatting.DARK_GRAY))
                     if (here) item.glow()
-                    item.setCallback { _, _, _ ->
+                    item.setCallback { _, _, _, _ ->
                         if (here) leave(player) else join(player, kit, ranked)
                         DuelText.sound(player, SoundEvents.UI_BUTTON_CLICK, 1.2f, 0.4f)
                         render()
@@ -229,19 +229,19 @@ object KitQueue {
                 }
                 queueButton(base + 2, true)
                 queueButton(base + 3, false)
-                gui.setSlot(base + 6, GuiElementBuilder(Items.CHEST).setName(Text.literal("Preview kit").formatted(Formatting.YELLOW))
-                    .setCallback { _, _, _ -> KitManager.preview(player, kit) { render(); gui.open() } })
-                gui.setSlot(base + 7, GuiElementBuilder(Items.ANVIL).setName(Text.literal("Edit layout").formatted(Formatting.YELLOW))
-                    .addLoreLine(Text.literal("Arrange where each item goes.").formatted(Formatting.GRAY))
-                    .setCallback { _, _, _ -> KitManager.openEditor(player, kit) { render(); gui.open() } })
+                gui.setSlot(base + 6, GuiElementBuilder(Items.CHEST).setName(Component.literal("Preview kit").withStyle(ChatFormatting.YELLOW))
+                    .setCallback { _, _, _, _ -> KitManager.preview(player, kit) { render(); gui.open() } })
+                gui.setSlot(base + 7, GuiElementBuilder(Items.ANVIL).setName(Component.literal("Edit layout").withStyle(ChatFormatting.YELLOW))
+                    .addLoreLine(Component.literal("Arrange where each item goes.").withStyle(ChatFormatting.GRAY))
+                    .setCallback { _, _, _, _ -> KitManager.openEditor(player, kit) { render(); gui.open() } })
             }
-            gui.setSlot(40, GuiElementBuilder(Items.BOOK).setName(Text.literal("Kit duels").formatted(Formatting.WHITE, Formatting.BOLD))
-                .addLoreLine(Text.literal("Fight with a preset kit on a small map.").formatted(Formatting.GRAY))
-                .addLoreLine(Text.literal("Your own items are saved and given back").formatted(Formatting.GRAY))
-                .addLoreLine(Text.literal("after the match, even after a crash.").formatted(Formatting.GRAY))
-                .addLoreLine(Text.literal("Challenge someone directly: /duel <player>,").formatted(Formatting.DARK_GRAY))
-                .addLoreLine(Text.literal("then pick a kit with the Kit button.").formatted(Formatting.DARK_GRAY)))
-            gui.setSlot(44, GuiElementBuilder(Items.BARRIER).setName(Text.literal("Close").formatted(Formatting.RED)).setCallback { _, _, _ -> gui.close() })
+            gui.setSlot(40, GuiElementBuilder(Items.BOOK).setName(Component.literal("Kit duels").withStyle(ChatFormatting.WHITE, ChatFormatting.BOLD))
+                .addLoreLine(Component.literal("Fight with a preset kit on a small map.").withStyle(ChatFormatting.GRAY))
+                .addLoreLine(Component.literal("Your own items are saved and given back").withStyle(ChatFormatting.GRAY))
+                .addLoreLine(Component.literal("after the match, even after a crash.").withStyle(ChatFormatting.GRAY))
+                .addLoreLine(Component.literal("Challenge someone directly: /duel <player>,").withStyle(ChatFormatting.DARK_GRAY))
+                .addLoreLine(Component.literal("then pick a kit with the Kit button.").withStyle(ChatFormatting.DARK_GRAY)))
+            gui.setSlot(44, GuiElementBuilder(Items.BARRIER).setName(Component.literal("Close").withStyle(ChatFormatting.RED)).setCallback { _, _, _, _ -> gui.close() })
         }
         render()
         gui.open()

@@ -5,29 +5,29 @@ import java.nio.file.Files
 import java.nio.file.Path
 import java.nio.file.StandardCopyOption
 import java.util.UUID
-import net.minecraft.block.Block
-import net.minecraft.block.BlockState
-import net.minecraft.block.entity.BlockEntity
-import net.minecraft.entity.Entity
-import net.minecraft.entity.ExperienceOrbEntity
-import net.minecraft.entity.ItemEntity
-import net.minecraft.entity.player.PlayerEntity
-import net.minecraft.entity.projectile.ProjectileEntity
-import net.minecraft.nbt.NbtCompound
-import net.minecraft.nbt.NbtHelper
+import net.minecraft.world.level.block.Block
+import net.minecraft.world.level.block.state.BlockState
+import net.minecraft.world.level.block.entity.BlockEntity
+import net.minecraft.world.entity.Entity
+import net.minecraft.world.entity.ExperienceOrb
+import net.minecraft.world.entity.item.ItemEntity
+import net.minecraft.world.entity.player.Player
+import net.minecraft.world.entity.projectile.Projectile
+import net.minecraft.nbt.CompoundTag
+import net.minecraft.nbt.NbtUtils
 import net.minecraft.nbt.NbtIo
-import net.minecraft.nbt.NbtList
-import net.minecraft.nbt.NbtSizeTracker
-import net.minecraft.nbt.NbtString
-import net.minecraft.registry.Registries
-import net.minecraft.registry.RegistryKey
-import net.minecraft.registry.RegistryKeys
-import net.minecraft.server.world.ServerWorld
-import net.minecraft.util.Identifier
-import net.minecraft.util.math.BlockPos
-import net.minecraft.util.math.Box
-import net.minecraft.util.math.ChunkPos
-import net.minecraft.world.World
+import net.minecraft.nbt.ListTag
+import net.minecraft.nbt.NbtAccounter
+import net.minecraft.nbt.StringTag
+import net.minecraft.core.registries.BuiltInRegistries
+import net.minecraft.resources.ResourceKey
+import net.minecraft.core.registries.Registries
+import net.minecraft.server.level.ServerLevel
+import net.minecraft.resources.Identifier
+import net.minecraft.core.BlockPos
+import net.minecraft.world.phys.AABB
+import net.minecraft.world.level.ChunkPos
+import net.minecraft.world.level.Level
 
 /**
  * A saved copy of every block (and block entity) in a box, used to put a duel area back the way it was.
@@ -36,7 +36,7 @@ import net.minecraft.world.World
  * typical reset touches a few hundred blocks and finishes in a tick or two. The work is spread over ticks with a budget.
  */
 class RegionSnapshot(
-    val world: RegistryKey<World>,
+    val world: ResourceKey<Level>,
     val min: BlockPos,
     val sizeX: Int,
     val sizeY: Int,
@@ -44,15 +44,15 @@ class RegionSnapshot(
     private val palette: List<BlockState>,
     private val blocks: IntArray,
     /** Block entity data by block index. */
-    private val blockEntities: Map<Int, NbtCompound>,
+    private val blockEntities: Map<Int, CompoundTag>,
     /** Entities that were already there when the snapshot was taken (item frames, armor stands, ...). Cleanup leaves them alone. */
     val keepEntities: Set<UUID>,
 ) {
     val volume get() = blocks.size
-    val max: BlockPos get() = min.add(sizeX - 1, sizeY - 1, sizeZ - 1)
+    val max: BlockPos get() = min.offset(sizeX - 1, sizeY - 1, sizeZ - 1)
 
     /** The region as an entity box (block corners, so it covers the full max block). */
-    fun box(): Box = Box(min.x.toDouble(), min.y.toDouble(), min.z.toDouble(), (min.x + sizeX).toDouble(), (min.y + sizeY).toDouble(),
+    fun box(): AABB = AABB(min.x.toDouble(), min.y.toDouble(), min.z.toDouble(), (min.x + sizeX).toDouble(), (min.y + sizeY).toDouble(),
         (min.z + sizeZ).toDouble())
 
     fun contains(pos: BlockPos): Boolean =
@@ -72,10 +72,10 @@ class RegionSnapshot(
     }
 
     /** The same blocks placed somewhere else (kit maps paste one template into many slots). */
-    fun relocated(world: RegistryKey<World>, newMin: BlockPos): RegionSnapshot =
+    fun relocated(world: ResourceKey<Level>, newMin: BlockPos): RegionSnapshot =
         RegionSnapshot(world, newMin, sizeX, sizeY, sizeZ, palette, blocks, blockEntities, emptySet())
 
-    private fun posOf(index: Int, out: BlockPos.Mutable): BlockPos.Mutable {
+    private fun posOf(index: Int, out: BlockPos.MutableBlockPos): BlockPos.MutableBlockPos {
         val x = index % sizeX
         val z = (index / sizeX) % sizeZ
         val y = index / (sizeX * sizeZ)
@@ -86,7 +86,7 @@ class RegionSnapshot(
      * Puts the region back over several ticks. Bottom layer first, so falling blocks always have their support.
      * Only positions where [include] is true are touched (the arena itself, not the stands around it).
      */
-    inner class Restore(private val level: ServerWorld, private val include: (BlockPos) -> Boolean = { true }) {
+    inner class Restore(private val level: ServerLevel, private val include: (BlockPos) -> Boolean = { true }) {
         private var cursor = 0
         var changed = 0
             private set
@@ -95,15 +95,15 @@ class RegionSnapshot(
 
         /** Checks up to [maxChecks] positions and rewrites up to [maxSets] of them. Returns true when finished. */
         fun step(maxChecks: Int, maxSets: Int): Boolean {
-            val pos = BlockPos.Mutable()
+            val pos = BlockPos.MutableBlockPos()
             var checks = 0
             var sets = 0
             while (cursor < volume && checks < maxChecks && sets < maxSets) {
                 posOf(cursor, pos)
                 val want = palette[blocks[cursor]]
                 if (include(pos) && level.getBlockState(pos) != want) {
-                    level.setBlockState(pos, want, FLAGS)
-                    blockEntities[cursor]?.let { restoreBlockEntity(pos.toImmutable(), want, it) }
+                    level.setBlock(pos, want, FLAGS)
+                    blockEntities[cursor]?.let { restoreBlockEntity(pos.immutable(), want, it) }
                     sets++
                     changed++
                 }
@@ -113,25 +113,25 @@ class RegionSnapshot(
             return done
         }
 
-        private fun restoreBlockEntity(pos: BlockPos, state: BlockState, nbt: NbtCompound) {
-            val be = BlockEntity.createFromNbt(pos, state, nbt.copy(), level.registryManager) ?: return
-            level.addBlockEntity(be)
-            level.updateListeners(pos, state, state, Block.NOTIFY_LISTENERS)
+        private fun restoreBlockEntity(pos: BlockPos, state: BlockState, nbt: CompoundTag) {
+            val be = BlockEntity.loadStatic(pos, state, nbt.copy(), level.registryAccess()) ?: return
+            level.setBlockEntity(be)
+            level.sendBlockUpdated(pos, state, state, Block.UPDATE_CLIENTS)
         }
     }
 
-    fun writeNbt(): NbtCompound {
-        val nbt = NbtCompound()
+    fun writeNbt(): CompoundTag {
+        val nbt = CompoundTag()
         nbt.putInt("version", 1)
-        nbt.putString("dimension", world.value.toString())
+        nbt.putString("dimension", world.identifier().toString())
         nbt.putIntArray("min", intArrayOf(min.x, min.y, min.z))
         nbt.putIntArray("size", intArrayOf(sizeX, sizeY, sizeZ))
-        nbt.put("palette", NbtList().also { list -> palette.forEach { list.add(NbtHelper.fromBlockState(it)) } })
+        nbt.put("palette", ListTag().also { list -> palette.forEach { list.add(NbtUtils.writeBlockState(it)) } })
         nbt.putIntArray("blocks", blocks)
-        nbt.put("blockEntities", NbtList().also { list ->
-            blockEntities.forEach { (index, data) -> list.add(NbtCompound().also { it.putInt("index", index); it.put("data", data) }) }
+        nbt.put("blockEntities", ListTag().also { list ->
+            blockEntities.forEach { (index, data) -> list.add(CompoundTag().also { it.putInt("index", index); it.put("data", data) }) }
         })
-        nbt.put("keepEntities", NbtList().also { list -> keepEntities.forEach { list.add(NbtString.of(it.toString())) } })
+        nbt.put("keepEntities", ListTag().also { list -> keepEntities.forEach { list.add(StringTag.valueOf(it.toString())) } })
         return nbt
     }
 
@@ -145,12 +145,12 @@ class RegionSnapshot(
 
     companion object {
         /** Notify clients, don't drop anything, don't spill containers being replaced, keep half-blocks (doors, beds) intact. */
-        private const val FLAGS = Block.NOTIFY_LISTENERS or Block.FORCE_STATE or Block.SKIP_DROPS or Block.SKIP_BLOCK_ENTITY_REPLACED_CALLBACK
+        private const val FLAGS = Block.UPDATE_CLIENTS or Block.UPDATE_KNOWN_SHAPE or Block.UPDATE_SUPPRESS_DROPS or Block.UPDATE_SKIP_BLOCK_ENTITY_SIDEEFFECTS
 
         /** Entities that are leftovers of a fight rather than part of the build. These are never kept. */
-        fun isDebris(entity: Entity): Boolean = entity is ItemEntity || entity is ExperienceOrbEntity || entity is ProjectileEntity
+        fun isDebris(entity: Entity): Boolean = entity is ItemEntity || entity is ExperienceOrb || entity is Projectile
 
-        fun capture(level: ServerWorld, a: BlockPos, b: BlockPos): RegionSnapshot {
+        fun capture(level: ServerLevel, a: BlockPos, b: BlockPos): RegionSnapshot {
             val min = BlockPos(minOf(a.x, b.x), minOf(a.y, b.y), minOf(a.z, b.z))
             val sx = maxOf(a.x, b.x) - min.x + 1
             val sy = maxOf(a.y, b.y) - min.y + 1
@@ -159,39 +159,39 @@ class RegionSnapshot(
             val palette = ArrayList<BlockState>()
             val index = HashMap<BlockState, Int>()
             val blocks = IntArray(sx * sy * sz)
-            val bes = HashMap<Int, NbtCompound>()
-            val pos = BlockPos.Mutable()
+            val bes = HashMap<Int, CompoundTag>()
+            val pos = BlockPos.MutableBlockPos()
             var i = 0
             for (y in 0 until sy) for (z in 0 until sz) for (x in 0 until sx) {
                 pos.set(min.x + x, min.y + y, min.z + z)
                 val state = level.getBlockState(pos)
                 blocks[i] = index.getOrPut(state) { palette += state; palette.size - 1 }
                 if (state.hasBlockEntity()) {
-                    level.getBlockEntity(pos)?.let { bes[i] = it.createNbtWithIdentifyingData(level.registryManager) }
+                    level.getBlockEntity(pos)?.let { bes[i] = it.saveWithFullMetadata(level.registryAccess()) }
                 }
                 i++
             }
 
-            val snap = RegionSnapshot(level.registryKey, min, sx, sy, sz, palette, blocks, bes, emptySet())
-            val keep = level.getOtherEntities(null, snap.box()) { it !is PlayerEntity && !isDebris(it) }.map { it.uuid }.toSet()
-            return RegionSnapshot(level.registryKey, min, sx, sy, sz, palette, blocks, bes, keep)
+            val snap = RegionSnapshot(level.dimension(), min, sx, sy, sz, palette, blocks, bes, emptySet())
+            val keep = level.getEntities(null, snap.box()) { it !is Player && !isDebris(it) }.map { it.uuid }.toSet()
+            return RegionSnapshot(level.dimension(), min, sx, sy, sz, palette, blocks, bes, keep)
         }
 
         fun load(path: Path): RegionSnapshot? {
             if (!Files.exists(path)) return null
             return try {
-                val nbt = NbtIo.readCompressed(path, NbtSizeTracker.ofUnlimitedBytes())
-                val dim = RegistryKey.of(RegistryKeys.WORLD, Identifier.of(nbt.getString("dimension", "minecraft:overworld")))
+                val nbt = NbtIo.readCompressed(path, NbtAccounter.unlimitedHeap())
+                val dim = ResourceKey.create(Registries.DIMENSION, Identifier.parse(nbt.getStringOr("dimension", "minecraft:overworld")))
                 val m = nbt.getIntArray("min").orElseThrow()
                 val s = nbt.getIntArray("size").orElseThrow()
-                val palette = nbt.getListOrEmpty("palette").map { NbtHelper.toBlockState(Registries.BLOCK, it as NbtCompound) }
+                val palette = nbt.getListOrEmpty("palette").map { NbtUtils.readBlockState(BuiltInRegistries.BLOCK, it as CompoundTag) }
                 val blocks = nbt.getIntArray("blocks").orElseThrow()
                 require(blocks.size == s[0] * s[1] * s[2]) { "block count doesn't match the region size" }
                 require(blocks.all { it in palette.indices }) { "block refers to a missing palette entry" }
-                val bes = HashMap<Int, NbtCompound>()
+                val bes = HashMap<Int, CompoundTag>()
                 nbt.getListOrEmpty("blockEntities").forEach { el ->
-                    val c = el as NbtCompound
-                    bes[c.getInt("index", -1)] = c.getCompoundOrEmpty("data")
+                    val c = el as CompoundTag
+                    bes[c.getIntOr("index", -1)] = c.getCompoundOrEmpty("data")
                 }
                 val keep = nbt.getListOrEmpty("keepEntities").mapNotNull { runCatching { UUID.fromString(it.asString().orElse("")) }.getOrNull() }.toSet()
                 RegionSnapshot(dim, BlockPos(m[0], m[1], m[2]), s[0], s[1], s[2], palette, blocks, bes, keep)

@@ -3,13 +3,13 @@ package io.github.skullyy.smpduels
 import io.github.skullyy.smpduels.data.DuelSavedState
 import java.util.Date
 import java.util.UUID
-import net.minecraft.server.BannedPlayerEntry
+import net.minecraft.server.players.UserBanListEntry
 import net.minecraft.server.MinecraftServer
-import net.minecraft.server.network.ServerPlayerEntity
-import net.minecraft.sound.SoundEvents
-import net.minecraft.text.Text
-import net.minecraft.util.Formatting
-import net.minecraft.world.GameMode
+import net.minecraft.server.level.ServerPlayer
+import net.minecraft.sounds.SoundEvents
+import net.minecraft.network.chat.Component
+import net.minecraft.ChatFormatting
+import net.minecraft.world.level.GameType
 
 /**
  * Hardcore duels: Loot, plus the loser is permanently dead.
@@ -41,47 +41,47 @@ object DuelHardcore {
     }
 
     /** The XP a player is carrying, in points (levels and the current bar). */
-    private fun totalXp(player: ServerPlayerEntity): Int {
+    private fun totalXp(player: ServerPlayer): Int {
         var points = 0
         for (level in 0 until player.experienceLevel) points += when {
             level >= 30 -> 112 + (level - 30) * 9
             level >= 15 -> 37 + (level - 15) * 5
             else -> 7 + level * 2
         }
-        return points + (player.experienceProgress * player.nextLevelExperience).toInt()
+        return points + (player.experienceProgress * player.xpNeededForNextLevel).toInt()
     }
 
     /** Called with the loser still loaded, right after Loot was taken. Records the death and moves XP if configured. */
-    fun onLost(server: MinecraftServer, loser: ServerPlayerEntity?, loserId: UUID, winner: ServerPlayerEntity?, winnerName: String) {
+    fun onLost(server: MinecraftServer, loser: ServerPlayer?, loserId: UUID, winner: ServerPlayer?, winnerName: String) {
         if (config.hardcoreXpToWinner && loser != null) {
             val xp = totalXp(loser)
             if (xp > 0) {
-                loser.setExperienceLevel(0)
+                loser.setExperienceLevels(0)
                 loser.setExperiencePoints(0)
-                winner?.addExperience(xp)
+                winner?.giveExperiencePoints(xp)
             }
         }
         DuelSavedState.get(server).addHardcoreDeath(loserId, winnerName)
     }
 
     /** Applies a pending hardcore death to [player] if they have one. Call after they've been returned home. */
-    fun applyIfPending(player: ServerPlayerEntity) {
-        val server = player.entityWorld.server ?: return
+    fun applyIfPending(player: ServerPlayer) {
+        val server = player.level().server ?: return
         val winnerName = DuelSavedState.get(server).takeHardcoreDeath(player.uuid) ?: return
         val name = player.name.string
-        server.playerManager.broadcast(Text.literal("☠ $name was slain by $winnerName in a hardcore duel").formatted(Formatting.WHITE), false)
-        server.playerManager.playerList.forEach { DuelText.sound(it, SoundEvents.ENTITY_LIGHTNING_BOLT_THUNDER, 1f, 0.6f) }
+        server.playerList.broadcastSystemMessage(Component.literal("☠ $name was slain by $winnerName in a hardcore duel").withStyle(ChatFormatting.WHITE), false)
+        server.playerList.players.forEach { DuelText.sound(it, SoundEvents.LIGHTNING_BOLT_THUNDER, 1f, 0.6f) }
         when (config.hardcoreDeathAction) {
             HardcoreDeathAction.SPECTATOR -> {
-                player.changeGameMode(GameMode.SPECTATOR)
-                DuelText.title(player, Text.literal("You died!").formatted(Formatting.RED, Formatting.BOLD),
-                    Text.literal("Lost a hardcore duel to $winnerName").formatted(Formatting.GRAY), stay = 80)
-                player.sendMessage(DuelText.error("You lost a hardcore duel to $winnerName. You're now a spectator for good."))
+                player.setGameMode(GameType.SPECTATOR)
+                DuelText.title(player, Component.literal("You died!").withStyle(ChatFormatting.RED, ChatFormatting.BOLD),
+                    Component.literal("Lost a hardcore duel to $winnerName").withStyle(ChatFormatting.GRAY), stay = 80)
+                player.sendSystemMessage(DuelText.error("You lost a hardcore duel to $winnerName. You're now a spectator for good."))
             }
             HardcoreDeathAction.BAN -> {
                 val reason = "Lost a hardcore duel to $winnerName"
-                server.playerManager.userBanList.add(BannedPlayerEntry(player.playerConfigEntry, Date(), "Duels", null, reason))
-                player.networkHandler.disconnect(Text.literal("☠ $reason.\nYou are dead on this server.").formatted(Formatting.RED))
+                server.playerList.bans.add(UserBanListEntry(player.nameAndId(), Date(), "Duels", null, reason))
+                player.connection.disconnect(Component.literal("☠ $reason.\nYou are dead on this server.").withStyle(ChatFormatting.RED))
             }
         }
     }

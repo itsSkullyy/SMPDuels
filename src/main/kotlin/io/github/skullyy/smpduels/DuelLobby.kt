@@ -10,21 +10,21 @@ import io.github.skullyy.smpduels.model.Matchup
 import io.github.skullyy.smpduels.model.Stakes
 import io.github.skullyy.smpduels.wild.WildSearch
 import java.util.UUID
-import net.minecraft.component.DataComponentTypes
-import net.minecraft.component.type.ContainerComponent
-import net.minecraft.inventory.Inventory
-import net.minecraft.inventory.SimpleInventory
-import net.minecraft.item.ItemStack
-import net.minecraft.item.Items
-import net.minecraft.registry.tag.ItemTags
-import net.minecraft.screen.ScreenHandlerType
-import net.minecraft.screen.slot.Slot
+import net.minecraft.core.component.DataComponents
+import net.minecraft.world.item.component.ItemContainerContents
+import net.minecraft.world.Container
+import net.minecraft.world.SimpleContainer
+import net.minecraft.world.item.ItemStack
+import net.minecraft.world.item.Items
+import net.minecraft.tags.ItemTags
+import net.minecraft.world.inventory.MenuType
+import net.minecraft.world.inventory.Slot
 import net.minecraft.server.MinecraftServer
-import net.minecraft.server.network.ServerPlayerEntity
-import net.minecraft.sound.SoundEvents
-import net.minecraft.text.Text
-import net.minecraft.util.Formatting
-import net.minecraft.util.collection.DefaultedList
+import net.minecraft.server.level.ServerPlayer
+import net.minecraft.sounds.SoundEvents
+import net.minecraft.network.chat.Component
+import net.minecraft.ChatFormatting
+import net.minecraft.core.NonNullList
 
 /**
  * The step between "accepted" and "teleported". Every player is reserved, their inventories are locked, and the
@@ -68,7 +68,7 @@ class DuelLobby(val matchup: Matchup, private val server: MinecraftServer, creat
     /** 1v1 only: the other player. */
     fun other(uuid: UUID): UUID = members.first { it != uuid }
     fun nameOf(uuid: UUID) = matchup.nameOf(uuid)
-    fun allPlayers(): List<ServerPlayerEntity> = members.mapNotNull(::player)
+    fun allPlayers(): List<ServerPlayer> = members.mapNotNull(::player)
 
     /** Set while the mod itself closes menus, so onClose doesn't treat it as a player cancelling. */
     private var closingOnPurpose = false
@@ -81,7 +81,7 @@ class DuelLobby(val matchup: Matchup, private val server: MinecraftServer, creat
     private val inSubMenu = HashSet<UUID>()
 
     // wager
-    private val tables = HashMap<UUID, SimpleInventory>()
+    private val tables = HashMap<UUID, SimpleContainer>()
     private val wagerReady = HashSet<UUID>()
     private var readyLockedUntil = 0
     /** After lock-in the tables are empty and escrow (saved state) is the only copy of the wagers. */
@@ -91,8 +91,8 @@ class DuelLobby(val matchup: Matchup, private val server: MinecraftServer, creat
     private val finalReady = HashSet<UUID>()
     private val shownItems = HashMap<UUID, List<Pair<ItemStack, Int>>>()
 
-    private fun player(uuid: UUID) = server.playerManager.getPlayer(uuid)
-    private val now get() = server.ticks
+    private fun player(uuid: UUID) = server.playerList.getPlayer(uuid)
+    private val now get() = server.tickCount
     private fun state() = DuelSavedState.get(server)
 
     fun timeoutTicks(): Int = 20 * when (stage) {
@@ -119,18 +119,23 @@ class DuelLobby(val matchup: Matchup, private val server: MinecraftServer, creat
         stage = Stage.WAGER
         stageStartTick = now
         for (uuid in members) {
-            val table = SimpleInventory(TABLE_SIZE)
-            table.addListener { onTableChanged(uuid) }
+            // Every change to the table goes through setChanged (what the old change listener hooked).
+            val table = object : SimpleContainer(TABLE_SIZE) {
+                override fun setChanged() {
+                    super.setChanged()
+                    onTableChanged(uuid)
+                }
+            }
             tables[uuid] = table
         }
         for (uuid in members) {
             val viewer = player(uuid) ?: continue
             val title = partner(uuid)?.let { "Wager vs ${nameOf(it)}" } ?: "Wager pool"
-            val gui = mainGui(viewer, ScreenHandlerType.GENERIC_9X6, title)
+            val gui = mainGui(viewer, MenuType.GENERIC_9x6, title)
             guis[uuid] = gui
             // Your side: real slots backed by your table, so items move like in a chest (drag or shift-click).
             val table = tables[uuid]!!
-            for (i in 0 until TABLE_SIZE) gui.setSlotRedirect(mySlot(i), Slot(table, i, 0, 0))
+            for (i in 0 until TABLE_SIZE) gui.setSlot(mySlot(i), Slot(table, i, 0, 0))
             renderWager(uuid)
             gui.open()
         }
@@ -148,7 +153,7 @@ class DuelLobby(val matchup: Matchup, private val server: MinecraftServer, creat
         wagerReady.clear()
         readyLockedUntil = now + READY_LOCK_TICKS
         // Mirror into saved escrow so a crash right now still returns these items.
-        state().setEscrow(owner, tables[owner]!!.heldStacks)
+        state().setEscrow(owner, tables[owner]!!.items)
         members.forEach(::renderWager)
     }
 
@@ -158,67 +163,67 @@ class DuelLobby(val matchup: Matchup, private val server: MinecraftServer, creat
         val viewer = player(uuid) ?: return
         val partnerId = partner(uuid)
 
-        for (row in 0 until 5) gui.setSlot(row * 9 + 4, GuiElementBuilder(Items.BLACK_STAINED_GLASS_PANE).hideTooltip())
+        for (row in 0 until 5) gui.setSlot(row * 9 + 4, GuiElementBuilder(Items.STAINED_GLASS_PANE.black()).hideTooltip())
         // The right side: your wager partner's table, or (pool) everyone else's items.
-        val right: List<ItemStack> = if (partnerId != null) tables[partnerId]?.heldStacks ?: emptyList()
-            else members.filter { it != uuid }.flatMap { tables[it]?.heldStacks ?: emptyList() }.filterNot { it.isEmpty }
+        val right: List<ItemStack> = if (partnerId != null) tables[partnerId]?.items ?: emptyList()
+            else members.filter { it != uuid }.flatMap { tables[it]?.items ?: emptyList() }.filterNot { it.isEmpty }
         gui.setSlot(22, GuiElementBuilder(Items.GOLD_INGOT)
-            .setName(Text.literal(if (partnerId != null) "← Yours   ·   ${nameOf(partnerId)}'s →" else "← Yours   ·   The rest of the pool →").formatted(Formatting.GOLD))
-            .apply { if (partnerId == null && right.size > TABLE_SIZE) addLoreLine(Text.literal("+${right.size - TABLE_SIZE} more stacks in the pool").formatted(Formatting.GRAY)) })
+            .setName(Component.literal(if (partnerId != null) "← Yours   ·   ${nameOf(partnerId)}'s →" else "← Yours   ·   The rest of the pool →").withStyle(ChatFormatting.GOLD))
+            .apply { if (partnerId == null && right.size > TABLE_SIZE) addLoreLine(Component.literal("+${right.size - TABLE_SIZE} more stacks in the pool").withStyle(ChatFormatting.GRAY)) })
         for (i in 0 until TABLE_SIZE) {
             val stack = right.getOrNull(i) ?: ItemStack.EMPTY
             gui.setSlot(theirSlot(i), if (stack.isEmpty) GuiElementBuilder(Items.AIR) else GuiElementBuilder.from(stack.copy()))
         }
 
-        for (i in 45 until 54) gui.setSlot(i, GuiElementBuilder(Items.GRAY_STAINED_GLASS_PANE).hideTooltip())
-        gui.setSlot(45, GuiElementBuilder(Items.RED_CONCRETE)
-            .setName(Text.literal("Cancel duel").formatted(Formatting.RED, Formatting.BOLD))
-            .addLoreLine(Text.literal("Everyone gets their items back.").formatted(Formatting.GRAY))
-            .setCallback { _, _, _ -> DuelManager.cancelLobby(this, "${nameOf(uuid)} cancelled", blame = listOf(uuid)) })
+        for (i in 45 until 54) gui.setSlot(i, GuiElementBuilder(Items.STAINED_GLASS_PANE.gray()).hideTooltip())
+        gui.setSlot(45, GuiElementBuilder(Items.CONCRETE.red())
+            .setName(Component.literal("Cancel duel").withStyle(ChatFormatting.RED, ChatFormatting.BOLD))
+            .addLoreLine(Component.literal("Everyone gets their items back.").withStyle(ChatFormatting.GRAY))
+            .setCallback { _, _, _, _ -> DuelManager.cancelLobby(this, "${nameOf(uuid)} cancelled", blame = listOf(uuid)) })
 
         gui.setSlot(46, GuiElementBuilder(Items.ENDER_CHEST)
-            .setName(Text.literal("Add from…").formatted(Formatting.LIGHT_PURPLE, Formatting.BOLD))
-            .addLoreLine(Text.literal("Pick items from your inventory,").formatted(Formatting.GRAY))
-            .addLoreLine(Text.literal("ender chest, or inside shulker boxes.").formatted(Formatting.GRAY))
-            .addLoreLine(Text.literal("Works even with a full inventory.").formatted(Formatting.GRAY))
-            .setCallback { _, _, _ -> openPicker(uuid, PickerView.ENDER_CHEST) })
+            .setName(Component.literal("Add from…").withStyle(ChatFormatting.LIGHT_PURPLE, ChatFormatting.BOLD))
+            .addLoreLine(Component.literal("Pick items from your inventory,").withStyle(ChatFormatting.GRAY))
+            .addLoreLine(Component.literal("ender chest, or inside shulker boxes.").withStyle(ChatFormatting.GRAY))
+            .addLoreLine(Component.literal("Works even with a full inventory.").withStyle(ChatFormatting.GRAY))
+            .setCallback { _, _, _, _ -> openPicker(uuid, PickerView.ENDER_CHEST) })
 
         val lockLeft = readyLockedUntil - now
         val mine = uuid in wagerReady
         val readyButton = when {
-            mine -> GuiElementBuilder(Items.LIME_STAINED_GLASS_PANE)
-                .setName(Text.literal("Ready ✔").formatted(Formatting.GREEN, Formatting.BOLD))
-                .addLoreLine(Text.literal("Click to un-ready.").formatted(Formatting.GRAY))
-            lockLeft > 0 -> GuiElementBuilder(Items.GRAY_CONCRETE)
-                .setName(Text.literal("Wager changed, wait ${(lockLeft + 19) / 20}s").formatted(Formatting.GRAY))
-            else -> GuiElementBuilder(Items.LIME_CONCRETE)
-                .setName(Text.literal("Ready").formatted(Formatting.GREEN, Formatting.BOLD))
-                .addLoreLine(Text.literal("Lock in what's on the table now.").formatted(Formatting.GRAY))
+            mine -> GuiElementBuilder(Items.STAINED_GLASS_PANE.lime())
+                .setName(Component.literal("Ready ✔").withStyle(ChatFormatting.GREEN, ChatFormatting.BOLD))
+                .addLoreLine(Component.literal("Click to un-ready.").withStyle(ChatFormatting.GRAY))
+            lockLeft > 0 -> GuiElementBuilder(Items.CONCRETE.gray())
+                .setName(Component.literal("Wager changed, wait ${(lockLeft + 19) / 20}s").withStyle(ChatFormatting.GRAY))
+            else -> GuiElementBuilder(Items.CONCRETE.lime())
+                .setName(Component.literal("Ready").withStyle(ChatFormatting.GREEN, ChatFormatting.BOLD))
+                .addLoreLine(Component.literal("Lock in what's on the table now.").withStyle(ChatFormatting.GRAY))
         }
-        gui.setSlot(48, readyButton.setCallback { _, _, _ -> clickWagerReady(uuid, viewer) })
+        gui.setSlot(48, readyButton.setCallback { _, _, _, _ -> clickWagerReady(uuid, viewer) })
 
-        val how = GuiElementBuilder(Items.BOOK).setName(Text.literal("How wagers work").formatted(Formatting.WHITE, Formatting.BOLD))
-            .addLoreLine(Text.literal("• Put items on your side (left), or use").formatted(Formatting.GRAY))
-            .addLoreLine(Text.literal("  Add from… for your ender chest / shulkers.").formatted(Formatting.GRAY))
+        val how = GuiElementBuilder(Items.BOOK).setName(Component.literal("How wagers work").withStyle(ChatFormatting.WHITE, ChatFormatting.BOLD))
+            .addLoreLine(Component.literal("• Put items on your side (left), or use").withStyle(ChatFormatting.GRAY))
+            .addLoreLine(Component.literal("  Add from… for your ender chest / shulkers.").withStyle(ChatFormatting.GRAY))
         when {
-            !isTeam -> how.addLoreLine(Text.literal("• Winner takes both sides.").formatted(Formatting.GRAY))
-            pool -> how.addLoreLine(Text.literal("• Everything goes into one pool. The winning").formatted(Formatting.GRAY))
-                .addLoreLine(Text.literal("  team takes turns picking items from it.").formatted(Formatting.GRAY))
-            else -> how.addLoreLine(Text.literal("• You wager against ${partnerId?.let(::nameOf) ?: "?"}. If your team").formatted(Formatting.GRAY))
-                .addLoreLine(Text.literal("  wins, you take both sides.").formatted(Formatting.GRAY))
+            !isTeam -> how.addLoreLine(Component.literal("• Winner takes both sides.").withStyle(ChatFormatting.GRAY))
+            pool -> how.addLoreLine(Component.literal("• Everything goes into one pool. The winning").withStyle(ChatFormatting.GRAY))
+                .addLoreLine(Component.literal("  team takes turns picking items from it.").withStyle(ChatFormatting.GRAY))
+            else -> how.addLoreLine(Component.literal("• You wager against ${partnerId?.let(::nameOf) ?: "?"}. If your team").withStyle(ChatFormatting.GRAY))
+                .addLoreLine(Component.literal("  wins, you take both sides.").withStyle(ChatFormatting.GRAY))
         }
-        how.addLoreLine(Text.literal("• Draw or cancel: items come back to you.").formatted(Formatting.GRAY))
-            .addLoreLine(Text.literal("• Any change un-readies everyone.").formatted(Formatting.GRAY))
-            .addLoreLine(Text.literal("• Wagered items aren't in your fight kit.").formatted(Formatting.GRAY))
-            .addLoreLine(Text.empty())
-            .addLoreLine(Text.literal("Closes in ${secondsLeft()}s").formatted(Formatting.DARK_GRAY))
+        how.addLoreLine(Component.literal("• Draw or cancel: items come back to you.").withStyle(ChatFormatting.GRAY))
+            .addLoreLine(Component.literal("• Any change un-readies everyone.").withStyle(ChatFormatting.GRAY))
+            .addLoreLine(Component.literal("• Wagered items aren't in your fight kit.").withStyle(ChatFormatting.GRAY))
+            .addLoreLine(Component.empty())
+            .addLoreLine(Component.literal("Closes in ${secondsLeft()}s").withStyle(ChatFormatting.DARK_GRAY))
         gui.setSlot(49, how)
 
         if (!isTeam && partnerId != null) {
             val theirs = partnerId in wagerReady
-            gui.setSlot(50, GuiElementBuilder(if (theirs) Items.LIME_DYE else Items.GRAY_DYE)
-                .setName(Text.literal("${nameOf(partnerId)}: ${if (theirs) "Ready ✔" else "Not ready"}")
-                    .formatted(if (theirs) Formatting.GREEN else Formatting.GRAY)))
+            gui.setSlot(50, GuiElementBuilder(if (theirs) Items.DYE.lime() else Items.DYE.gray())
+                .setName(Component.literal("${nameOf(partnerId)}: ${if (theirs) "Ready ✔" else "Not ready"}")
+                    .withStyle(if (theirs) ChatFormatting.GREEN else ChatFormatting.GRAY)))
         } else {
             gui.setSlot(50, readyCount(wagerReady))
         }
@@ -227,20 +232,20 @@ class DuelLobby(val matchup: Matchup, private val server: MinecraftServer, creat
     /** "Ready: 3/4" with who's still missing. */
     private fun readyCount(ready: Set<UUID>): GuiElementBuilder {
         val all = ready.size == members.size
-        val item = GuiElementBuilder(if (all) Items.LIME_DYE else Items.GRAY_DYE)
-            .setName(Text.literal("Ready: ${ready.size}/${members.size}").formatted(if (all) Formatting.GREEN else Formatting.GRAY, Formatting.BOLD))
+        val item = GuiElementBuilder(if (all) Items.DYE.lime() else Items.DYE.gray())
+            .setName(Component.literal("Ready: ${ready.size}/${members.size}").withStyle(if (all) ChatFormatting.GREEN else ChatFormatting.GRAY, ChatFormatting.BOLD))
         members.forEach { u ->
-            item.addLoreLine(Text.literal((if (u in ready) "✔ " else "… ") + nameOf(u)).formatted(if (u in ready) Formatting.GREEN else Formatting.GRAY))
+            item.addLoreLine(Component.literal((if (u in ready) "✔ " else "… ") + nameOf(u)).withStyle(if (u in ready) ChatFormatting.GREEN else ChatFormatting.GRAY))
         }
         return item
     }
 
-    private fun clickWagerReady(uuid: UUID, viewer: ServerPlayerEntity) {
+    private fun clickWagerReady(uuid: UUID, viewer: ServerPlayer) {
         if (uuid in wagerReady) {
             wagerReady -= uuid
         } else {
             if (readyLockedUntil > now) {
-                DuelText.sound(viewer, SoundEvents.BLOCK_NOTE_BLOCK_BASS, 0.6f)
+                DuelText.sound(viewer, SoundEvents.NOTE_BLOCK_BASS, 0.6f)
                 return
             }
             wagerReady += uuid
@@ -257,8 +262,8 @@ class DuelLobby(val matchup: Matchup, private val server: MinecraftServer, creat
     private fun lockWagers() {
         locked = true
         for ((owner, table) in tables) {
-            state().setEscrow(owner, table.heldStacks)
-            table.clear()
+            state().setEscrow(owner, table.items)
+            table.clearContent()
         }
     }
 
@@ -268,8 +273,8 @@ class DuelLobby(val matchup: Matchup, private val server: MinecraftServer, creat
         if (locked) return
         locked = true
         for ((owner, table) in tables) {
-            val items = table.heldStacks.filterNot { it.isEmpty }.map(ItemStack::copy)
-            table.clear()
+            val items = table.items.filterNot { it.isEmpty }.map(ItemStack::copy)
+            table.clearContent()
             state().takeEscrow(owner)
             DuelStakes.deliver(server, owner, items, "wager returned")
         }
@@ -285,8 +290,8 @@ class DuelLobby(val matchup: Matchup, private val server: MinecraftServer, creat
 
     private fun openPicker(uuid: UUID, initial: PickerView) {
         val viewer = player(uuid) ?: return
-        val gui = SimpleGui(ScreenHandlerType.GENERIC_9X6, viewer, false)
-        gui.title = Text.literal("Add to your wager")
+        val gui = SimpleGui(MenuType.GENERIC_9x6, viewer, false)
+        gui.title = Component.literal("Add to your wager")
         var view = initial
         var shulker: ShulkerRef? = null
 
@@ -296,12 +301,12 @@ class DuelLobby(val matchup: Matchup, private val server: MinecraftServer, creat
             for (i in 0 until 54) gui.clearSlot(i)
 
             val source: List<ItemStack> = when (view) {
-                PickerView.INVENTORY -> (9 until 36).map { viewer.inventory.getStack(it) } + (0 until 9).map { viewer.inventory.getStack(it) }
-                PickerView.ENDER_CHEST -> (0 until viewer.enderChestInventory.size()).map { viewer.enderChestInventory.getStack(it) }
+                PickerView.INVENTORY -> (9 until 36).map { viewer.inventory.getItem(it) } + (0 until 9).map { viewer.inventory.getItem(it) }
+                PickerView.ENDER_CHEST -> (0 until viewer.enderChestInventory.containerSize).map { viewer.enderChestInventory.getItem(it) }
                 PickerView.SHULKER -> shulker?.let { ref -> resolveShulker(viewer, ref)?.let(::shulkerContents) } ?: run {
                     view = if (shulker?.inEnderChest == true) PickerView.ENDER_CHEST else PickerView.INVENTORY
                     shulker = null
-                    viewer.sendMessage(DuelText.error("That shulker box moved."), true)
+                    viewer.sendSystemMessage(DuelText.error("That shulker box moved."), true)
                     return@render render()
                 }
             }
@@ -311,18 +316,18 @@ class DuelLobby(val matchup: Matchup, private val server: MinecraftServer, creat
                 if (stack.isEmpty) return@forEachIndexed
                 val isShulker = renderedView != PickerView.SHULKER && isShulkerBox(stack)
                 val element = GuiElementBuilder.from(stack.copy())
-                    .addLoreLine(Text.empty())
-                    .addLoreLine(Text.literal("Left-click: wager the whole stack").formatted(Formatting.YELLOW))
-                    .addLoreLine(Text.literal(if (isShulker) "Right-click: look inside" else "Right-click: wager 1").formatted(Formatting.YELLOW))
-                    .setCallback { _, type, _ ->
+                    .addLoreLine(Component.empty())
+                    .addLoreLine(Component.literal("Left-click: wager the whole stack").withStyle(ChatFormatting.YELLOW))
+                    .addLoreLine(Component.literal(if (isShulker) "Right-click: look inside" else "Right-click: wager 1").withStyle(ChatFormatting.YELLOW))
+                    .setCallback { _, type, _, _ ->
                         val slot = when (renderedView) {
                             PickerView.INVENTORY -> if (displayIndex < 27) displayIndex + 9 else displayIndex - 27
                             else -> displayIndex
                         }
                         if (isShulker && type.isRight) {
                             val inEnder = renderedView == PickerView.ENDER_CHEST
-                            val inv: Inventory = if (inEnder) viewer.enderChestInventory else viewer.inventory
-                            shulker = ShulkerRef(inEnder, slot, inv.getStack(slot).copy())
+                            val inv: Container = if (inEnder) viewer.enderChestInventory else viewer.inventory
+                            shulker = ShulkerRef(inEnder, slot, inv.getItem(slot).copy())
                             view = PickerView.SHULKER
                         } else {
                             pick(viewer, renderedView, slot, shulker, type)
@@ -333,19 +338,19 @@ class DuelLobby(val matchup: Matchup, private val server: MinecraftServer, creat
             }
 
             // Row 5 divider + header, row 6 navigation
-            for (i in 36 until 45) gui.setSlot(i, GuiElementBuilder(Items.BLACK_STAINED_GLASS_PANE).hideTooltip())
-            for (i in 45 until 54) gui.setSlot(i, GuiElementBuilder(Items.GRAY_STAINED_GLASS_PANE).hideTooltip())
+            for (i in 36 until 45) gui.setSlot(i, GuiElementBuilder(Items.STAINED_GLASS_PANE.black()).hideTooltip())
+            for (i in 45 until 54) gui.setSlot(i, GuiElementBuilder(Items.STAINED_GLASS_PANE.gray()).hideTooltip())
             val header = when (view) {
                 PickerView.INVENTORY -> "Your inventory"
                 PickerView.ENDER_CHEST -> "Your ender chest"
-                PickerView.SHULKER -> "Inside: " + (shulker?.expected?.name?.string ?: "Shulker box")
+                PickerView.SHULKER -> "Inside: " + (shulker?.expected?.hoverName?.string ?: "Shulker box")
             }
-            gui.setSlot(40, GuiElementBuilder(Items.NAME_TAG).setName(Text.literal(header).formatted(Formatting.AQUA, Formatting.BOLD))
-                .addLoreLine(Text.literal("Items go straight onto your side of the table.").formatted(Formatting.GRAY)))
+            gui.setSlot(40, GuiElementBuilder(Items.NAME_TAG).setName(Component.literal(header).withStyle(ChatFormatting.AQUA, ChatFormatting.BOLD))
+                .addLoreLine(Component.literal("Items go straight onto your side of the table.").withStyle(ChatFormatting.GRAY)))
 
             gui.setSlot(45, GuiElementBuilder(Items.ARROW)
-                .setName(Text.literal(if (view == PickerView.SHULKER) "Back" else "Back to the wager table").formatted(Formatting.YELLOW))
-                .setCallback { _, _, _ ->
+                .setName(Component.literal(if (view == PickerView.SHULKER) "Back" else "Back to the wager table").withStyle(ChatFormatting.YELLOW))
+                .setCallback { _, _, _, _ ->
                     if (view == PickerView.SHULKER) {
                         view = if (shulker?.inEnderChest == true) PickerView.ENDER_CHEST else PickerView.INVENTORY
                         shulker = null
@@ -355,22 +360,22 @@ class DuelLobby(val matchup: Matchup, private val server: MinecraftServer, creat
                     }
                 })
             gui.setSlot(47, GuiElementBuilder(Items.CHEST)
-                .setName(Text.literal("Inventory").formatted(Formatting.WHITE, Formatting.BOLD))
+                .setName(Component.literal("Inventory").withStyle(ChatFormatting.WHITE, ChatFormatting.BOLD))
                 .apply { if (view == PickerView.INVENTORY) glow() }
-                .setCallback { _, _, _ -> view = PickerView.INVENTORY; shulker = null; render() })
+                .setCallback { _, _, _, _ -> view = PickerView.INVENTORY; shulker = null; render() })
             gui.setSlot(48, GuiElementBuilder(Items.ENDER_CHEST)
-                .setName(Text.literal("Ender chest").formatted(Formatting.LIGHT_PURPLE, Formatting.BOLD))
+                .setName(Component.literal("Ender chest").withStyle(ChatFormatting.LIGHT_PURPLE, ChatFormatting.BOLD))
                 .apply { if (view == PickerView.ENDER_CHEST) glow() }
-                .setCallback { _, _, _ -> view = PickerView.ENDER_CHEST; shulker = null; render() })
-            val onTable = tables[uuid]?.heldStacks?.count { !it.isEmpty } ?: 0
+                .setCallback { _, _, _, _ -> view = PickerView.ENDER_CHEST; shulker = null; render() })
+            val onTable = tables[uuid]?.items?.count { !it.isEmpty } ?: 0
             gui.setSlot(50, GuiElementBuilder(Items.GOLD_INGOT)
-                .setName(Text.literal("On your side: $onTable / $TABLE_SIZE stacks").formatted(Formatting.GOLD)))
+                .setName(Component.literal("On your side: $onTable / $TABLE_SIZE stacks").withStyle(ChatFormatting.GOLD)))
             gui.setSlot(53, GuiElementBuilder(Items.BOOK)
-                .setName(Text.literal("How to use").formatted(Formatting.WHITE, Formatting.BOLD))
-                .addLoreLine(Text.literal("Left-click an item: wager the whole stack").formatted(Formatting.GRAY))
-                .addLoreLine(Text.literal("Right-click an item: wager 1").formatted(Formatting.GRAY))
-                .addLoreLine(Text.literal("Right-click a shulker box: look inside").formatted(Formatting.GRAY))
-                .addLoreLine(Text.literal("To take something back, use the table.").formatted(Formatting.DARK_GRAY)))
+                .setName(Component.literal("How to use").withStyle(ChatFormatting.WHITE, ChatFormatting.BOLD))
+                .addLoreLine(Component.literal("Left-click an item: wager the whole stack").withStyle(ChatFormatting.GRAY))
+                .addLoreLine(Component.literal("Right-click an item: wager 1").withStyle(ChatFormatting.GRAY))
+                .addLoreLine(Component.literal("Right-click a shulker box: look inside").withStyle(ChatFormatting.GRAY))
+                .addLoreLine(Component.literal("To take something back, use the table.").withStyle(ChatFormatting.DARK_GRAY)))
         }
 
         inSubMenu += uuid
@@ -379,56 +384,56 @@ class DuelLobby(val matchup: Matchup, private val server: MinecraftServer, creat
     }
 
     /** Moves items from a picker source straight onto [viewer]'s table. */
-    private fun pick(viewer: ServerPlayerEntity, view: PickerView, slot: Int, shulker: ShulkerRef?, type: ClickType) {
+    private fun pick(viewer: ServerPlayer, view: PickerView, slot: Int, shulker: ShulkerRef?, type: ClickType) {
         val table = tables[viewer.uuid] ?: return
         if (view == PickerView.SHULKER) {
             val ref = shulker ?: return
             val box = resolveShulker(viewer, ref) ?: return
-            val contents = DefaultedList.ofSize(SHULKER_SIZE, ItemStack.EMPTY)
-            box.getOrDefault(DataComponentTypes.CONTAINER, ContainerComponent.DEFAULT).copyTo(contents)
+            val contents = NonNullList.withSize(SHULKER_SIZE, ItemStack.EMPTY)
+            box.getOrDefault(DataComponents.CONTAINER, ItemContainerContents.EMPTY).copyInto(contents)
             val stack = contents.getOrNull(slot)?.takeIf { !it.isEmpty } ?: return
             val moved = moveToTable(viewer, table, stack, if (type.isRight) 1 else stack.count)
             if (moved > 0) {
-                box.set(DataComponentTypes.CONTAINER, ContainerComponent.fromStacks(contents))
+                box.set(DataComponents.CONTAINER, ItemContainerContents.fromItems(contents))
                 ref.expected = box.copy()
-                (if (ref.inEnderChest) viewer.enderChestInventory else viewer.inventory).markDirty()
+                (if (ref.inEnderChest) viewer.enderChestInventory else viewer.inventory).setChanged()
             }
         } else {
-            val inv: Inventory = if (view == PickerView.ENDER_CHEST) viewer.enderChestInventory else viewer.inventory
-            val stack = inv.getStack(slot).takeIf { !it.isEmpty } ?: return
+            val inv: Container = if (view == PickerView.ENDER_CHEST) viewer.enderChestInventory else viewer.inventory
+            val stack = inv.getItem(slot).takeIf { !it.isEmpty } ?: return
             val moved = moveToTable(viewer, table, stack, if (type.isRight) 1 else stack.count)
-            if (moved > 0) inv.markDirty()
+            if (moved > 0) inv.setChanged()
         }
-        viewer.currentScreenHandler.sendContentUpdates()
+        viewer.containerMenu.broadcastChanges()
     }
 
     /** Adds up to [amount] of [source] to the table and removes exactly what fit from [source]. Returns the amount moved. */
-    private fun moveToTable(viewer: ServerPlayerEntity, table: SimpleInventory, source: ItemStack, amount: Int): Int {
-        val leftover = table.addStack(source.copyWithCount(amount))
+    private fun moveToTable(viewer: ServerPlayer, table: SimpleContainer, source: ItemStack, amount: Int): Int {
+        val leftover = table.addItem(source.copyWithCount(amount))
         val moved = amount - leftover.count
         if (moved <= 0) {
-            viewer.sendMessage(DuelText.error("Your side of the table is full."), true)
-            DuelText.sound(viewer, SoundEvents.BLOCK_NOTE_BLOCK_BASS, 0.6f)
+            viewer.sendSystemMessage(DuelText.error("Your side of the table is full."), true)
+            DuelText.sound(viewer, SoundEvents.NOTE_BLOCK_BASS, 0.6f)
             return 0
         }
-        source.decrement(moved)
-        DuelText.sound(viewer, SoundEvents.ENTITY_ITEM_PICKUP, 1.2f, 0.4f)
+        source.shrink(moved)
+        DuelText.sound(viewer, SoundEvents.ITEM_PICKUP, 1.2f, 0.4f)
         return moved
     }
 
-    private fun resolveShulker(viewer: ServerPlayerEntity, ref: ShulkerRef): ItemStack? {
-        val inv: Inventory = if (ref.inEnderChest) viewer.enderChestInventory else viewer.inventory
-        val stack = inv.getStack(ref.slot)
-        return stack.takeIf { isShulkerBox(it) && ItemStack.areEqual(it, ref.expected) }
+    private fun resolveShulker(viewer: ServerPlayer, ref: ShulkerRef): ItemStack? {
+        val inv: Container = if (ref.inEnderChest) viewer.enderChestInventory else viewer.inventory
+        val stack = inv.getItem(ref.slot)
+        return stack.takeIf { isShulkerBox(it) && ItemStack.matches(it, ref.expected) }
     }
 
     private fun shulkerContents(box: ItemStack): List<ItemStack> {
-        val contents = DefaultedList.ofSize(SHULKER_SIZE, ItemStack.EMPTY)
-        box.getOrDefault(DataComponentTypes.CONTAINER, ContainerComponent.DEFAULT).copyTo(contents)
+        val contents = NonNullList.withSize(SHULKER_SIZE, ItemStack.EMPTY)
+        box.getOrDefault(DataComponents.CONTAINER, ItemContainerContents.EMPTY).copyInto(contents)
         return contents
     }
 
-    private fun isShulkerBox(stack: ItemStack) = stack.isIn(ItemTags.SHULKER_BOXES)
+    private fun isShulkerBox(stack: ItemStack) = stack.`is`(ItemTags.SHULKER_BOXES)
 
     // Ready up
 
@@ -445,7 +450,7 @@ class DuelLobby(val matchup: Matchup, private val server: MinecraftServer, creat
                 matchup.quick -> "Quick duel vs ${nameOf(other(uuid))}"
                 else -> "Ready up vs ${nameOf(other(uuid))}"
             }
-            val gui = mainGui(viewer, ScreenHandlerType.GENERIC_9X6, title)
+            val gui = mainGui(viewer, MenuType.GENERIC_9x6, title)
             guis[uuid] = gui
             renderReady(uuid)
             gui.open()
@@ -461,22 +466,22 @@ class DuelLobby(val matchup: Matchup, private val server: MinecraftServer, creat
         val reopen = { backToMain(uuid) }
         val beforeView = { inSubMenu += uuid; Unit }
 
-        for (i in 0 until 54) gui.setSlot(i, GuiElementBuilder(Items.GRAY_STAINED_GLASS_PANE).hideTooltip())
-        for (i in 18 until 27) gui.setSlot(i, GuiElementBuilder(Items.BLACK_STAINED_GLASS_PANE).hideTooltip())
+        for (i in 0 until 54) gui.setSlot(i, GuiElementBuilder(Items.STAINED_GLASS_PANE.gray()).hideTooltip())
+        for (i in 18 until 27) gui.setSlot(i, GuiElementBuilder(Items.STAINED_GLASS_PANE.black()).hideTooltip())
         if (isTeam) {
             // One row per team: banner + every player's head (click a head to see their whole kit).
             for (t in 0..1) {
                 val row = t * 9
                 val mine = matchup.member(uuid)?.team == t
-                gui.setSlot(row, GuiElementBuilder(if (t == 0) Items.BLUE_BANNER else Items.RED_BANNER)
-                    .setName(Text.literal(if (mine) "Your team" else "Opponents").formatted(if (t == 0) Formatting.BLUE else Formatting.RED,
-                        Formatting.BOLD)))
+                gui.setSlot(row, GuiElementBuilder(if (t == 0) Items.BANNER.blue() else Items.BANNER.red())
+                    .setName(Component.literal(if (mine) "Your team" else "Opponents").withStyle(if (t == 0) ChatFormatting.BLUE else ChatFormatting.RED,
+                        ChatFormatting.BOLD)))
                 matchup.team(t).forEachIndexed { i, m ->
                     val p = player(m.uuid) ?: return@forEachIndexed
                     val ready = m.uuid in finalReady
                     gui.setSlot(row + 1 + i * 2, DuelMenus.kitHead(p, if (m.uuid == uuid) "You" else m.name, viewer, reopen, beforeView)
-                        .addLoreLine(Text.empty())
-                        .addLoreLine(Text.literal(if (ready) "Ready ✔" else "Not ready").formatted(if (ready) Formatting.GREEN else Formatting.GRAY))
+                        .addLoreLine(Component.empty())
+                        .addLoreLine(Component.literal(if (ready) "Ready ✔" else "Not ready").withStyle(if (ready) ChatFormatting.GREEN else ChatFormatting.GRAY))
                         .apply { if (ready) glow() })
                 }
             }
@@ -489,16 +494,16 @@ class DuelLobby(val matchup: Matchup, private val server: MinecraftServer, creat
                 val p = player(m) ?: return@forEachIndexed
                 val ready = m in finalReady
                 gui.setSlot(i * 9 + 1, GuiElementBuilder(Items.PLAYER_HEAD).setProfile(p.gameProfile)
-                    .setName(Text.literal(if (m == uuid) "You" else nameOf(m)).formatted(Formatting.GOLD, Formatting.BOLD))
-                    .addLoreLine(Text.literal(if (ready) "Ready ✔" else "Not ready").formatted(if (ready) Formatting.GREEN else Formatting.GRAY)))
+                    .setName(Component.literal(if (m == uuid) "You" else nameOf(m)).withStyle(ChatFormatting.GOLD, ChatFormatting.BOLD))
+                    .addLoreLine(Component.literal(if (ready) "Ready ✔" else "Not ready").withStyle(if (ready) ChatFormatting.GREEN else ChatFormatting.GRAY)))
             }
             gui.setSlot(5, GuiElementBuilder(KitManager.icon(kit))
-                .setName(Text.literal("${KitManager.name(kit)} kit").formatted(Formatting.AQUA, Formatting.BOLD))
-                .addLoreLine(Text.literal("You both fight with this kit.").formatted(Formatting.GRAY))
-                .addLoreLine(Text.literal("Your own items are saved and given").formatted(Formatting.GRAY))
-                .addLoreLine(Text.literal("back after the match.").formatted(Formatting.GRAY))
-                .addLoreLine(Text.literal("Click to see it in your layout").formatted(Formatting.DARK_GRAY))
-                .setCallback { _, _, _ -> beforeView(); KitManager.preview(viewer, kit, reopen) })
+                .setName(Component.literal("${KitManager.name(kit)} kit").withStyle(ChatFormatting.AQUA, ChatFormatting.BOLD))
+                .addLoreLine(Component.literal("You both fight with this kit.").withStyle(ChatFormatting.GRAY))
+                .addLoreLine(Component.literal("Your own items are saved and given").withStyle(ChatFormatting.GRAY))
+                .addLoreLine(Component.literal("back after the match.").withStyle(ChatFormatting.GRAY))
+                .addLoreLine(Component.literal("Click to see it in your layout").withStyle(ChatFormatting.DARK_GRAY))
+                .setCallback { _, _, _, _ -> beforeView(); KitManager.preview(viewer, kit, reopen) })
             DuelMenus.settingsRow(gui, settings, null, spectatorSlot = 40, rulesSlot = 36)
         } else {
             val a = members[0]
@@ -519,47 +524,47 @@ class DuelLobby(val matchup: Matchup, private val server: MinecraftServer, creat
             }
         }
 
-        gui.setSlot(45, GuiElementBuilder(Items.RED_CONCRETE)
-            .setName(Text.literal("Cancel duel").formatted(Formatting.RED, Formatting.BOLD))
-            .setCallback { _, _, _ -> DuelManager.cancelLobby(this, "${nameOf(uuid)} cancelled", blame = listOf(uuid)) })
+        gui.setSlot(45, GuiElementBuilder(Items.CONCRETE.red())
+            .setName(Component.literal("Cancel duel").withStyle(ChatFormatting.RED, ChatFormatting.BOLD))
+            .setCallback { _, _, _, _ -> DuelManager.cancelLobby(this, "${nameOf(uuid)} cancelled", blame = listOf(uuid)) })
         if (isTeam) {
             gui.setSlot(47, readyCount(finalReady))
         } else {
             val theirs = other(uuid) in finalReady
-            gui.setSlot(47, GuiElementBuilder(if (theirs) Items.LIME_DYE else Items.GRAY_DYE)
-                .setName(Text.literal("${nameOf(other(uuid))}: ${if (theirs) "Ready ✔" else "Not ready"}")
-                    .formatted(if (theirs) Formatting.GREEN else Formatting.GRAY)))
+            gui.setSlot(47, GuiElementBuilder(if (theirs) Items.DYE.lime() else Items.DYE.gray())
+                .setName(Component.literal("${nameOf(other(uuid))}: ${if (theirs) "Ready ✔" else "Not ready"}")
+                    .withStyle(if (theirs) ChatFormatting.GREEN else ChatFormatting.GRAY)))
         }
         gui.setSlot(49, GuiElementBuilder(Items.BOOK)
-            .setName(Text.literal("Ready up").formatted(Formatting.WHITE, Formatting.BOLD))
-            .addLoreLine(Text.literal(if (isTeam) "Everyone must click Ready to fight." else "Both players must click Ready to fight.").formatted(Formatting.GRAY))
+            .setName(Component.literal("Ready up").withStyle(ChatFormatting.WHITE, ChatFormatting.BOLD))
+            .addLoreLine(Component.literal(if (isTeam) "Everyone must click Ready to fight." else "Both players must click Ready to fight.").withStyle(ChatFormatting.GRAY))
             .apply {
                 if (settings.stakes == Stakes.HARDCORE) {
-                    addLoreLine(Text.literal("☠ HARDCORE: ${if (isTeam) "everyone eliminated" else "the loser"} ${DuelHardcore.fate()}.").formatted(Formatting.DARK_RED, Formatting.BOLD))
+                    addLoreLine(Component.literal("☠ HARDCORE: ${if (isTeam) "everyone eliminated" else "the loser"} ${DuelHardcore.fate()}.").withStyle(ChatFormatting.DARK_RED, ChatFormatting.BOLD))
                     glow()
                 }
                 if (!isTeam) {
                     val other = player(other(uuid))
                     if (other != null) DuelStats.ratedPreview(server, viewer, other).let {
-                        addLoreLine(Text.literal("⚖ $it").formatted(if (it == "Rated") Formatting.AQUA else Formatting.DARK_GRAY))
+                        addLoreLine(Component.literal("⚖ $it").withStyle(if (it == "Rated") ChatFormatting.AQUA else ChatFormatting.DARK_GRAY))
                     }
                 } else if (!Duels.config.teamDuelsRated) {
-                    addLoreLine(Text.literal("⚖ Team duels don't change tiers").formatted(Formatting.DARK_GRAY))
+                    addLoreLine(Component.literal("⚖ Team duels don't change tiers").withStyle(ChatFormatting.DARK_GRAY))
                 }
             }
-            .addLoreLine(Text.literal("The duel is cancelled if anyone:").formatted(Formatting.GRAY))
-            .addLoreLine(Text.literal(" • closes this menu").formatted(Formatting.GRAY))
-            .addLoreLine(Text.literal(" • tries to drop an item").formatted(Formatting.GRAY))
-            .addLoreLine(Text.literal(" • gains or loses any item").formatted(Formatting.GRAY))
-            .addLoreLine(Text.literal("Moving items around your own inventory is fine.").formatted(Formatting.DARK_GRAY))
-            .addLoreLine(Text.empty())
-            .addLoreLine(Text.literal("Closes in ${secondsLeft()}s").formatted(Formatting.DARK_GRAY)))
+            .addLoreLine(Component.literal("The duel is cancelled if anyone:").withStyle(ChatFormatting.GRAY))
+            .addLoreLine(Component.literal(" • closes this menu").withStyle(ChatFormatting.GRAY))
+            .addLoreLine(Component.literal(" • tries to drop an item").withStyle(ChatFormatting.GRAY))
+            .addLoreLine(Component.literal(" • gains or loses any item").withStyle(ChatFormatting.GRAY))
+            .addLoreLine(Component.literal("Moving items around your own inventory is fine.").withStyle(ChatFormatting.DARK_GRAY))
+            .addLoreLine(Component.empty())
+            .addLoreLine(Component.literal("Closes in ${secondsLeft()}s").withStyle(ChatFormatting.DARK_GRAY)))
         val mine = uuid in finalReady
-        gui.setSlot(53, GuiElementBuilder(if (mine) Items.LIME_STAINED_GLASS_PANE else Items.LIME_CONCRETE)
-            .setName(Text.literal(if (mine) "Ready ✔" else "Ready").formatted(Formatting.GREEN, Formatting.BOLD))
-            .addLoreLine(Text.literal(if (mine) "Click to un-ready." else "Agree to fight with these kits.").formatted(Formatting.GRAY))
+        gui.setSlot(53, GuiElementBuilder(if (mine) Items.STAINED_GLASS_PANE.lime() else Items.CONCRETE.lime())
+            .setName(Component.literal(if (mine) "Ready ✔" else "Ready").withStyle(ChatFormatting.GREEN, ChatFormatting.BOLD))
+            .addLoreLine(Component.literal(if (mine) "Click to un-ready." else "Agree to fight with these kits.").withStyle(ChatFormatting.GRAY))
             .apply { if (mine) glow() }
-            .setCallback { _, _, _ ->
+            .setCallback { _, _, _, _ ->
                 if (uuid in finalReady) finalReady -= uuid else finalReady += uuid
                 DuelText.sound(viewer, SoundEvents.UI_BUTTON_CLICK, 1.2f, 0.4f)
                 if (finalReady.size == members.size) return@setCallback DuelManager.startFromLobby(this)
@@ -578,19 +583,19 @@ class DuelLobby(val matchup: Matchup, private val server: MinecraftServer, creat
         notifyAll(DuelText.info(if (settings.kit != null) "Everyone's ready! Getting the map ready…" else "Everyone's ready! Finding a spot in the wild… Keep your items as they are."))
     }
 
-    private fun wagerButton(viewer: ServerPlayerEntity, owners: List<UUID>, label: String, reopen: () -> Unit,
+    private fun wagerButton(viewer: ServerPlayer, owners: List<UUID>, label: String, reopen: () -> Unit,
         beforeView: () -> Unit): GuiElementBuilder {
         val items = owners.flatMap { state().escrow[it] ?: emptyList() }
         return GuiElementBuilder(if (items.isEmpty()) Items.GLASS_BOTTLE else Items.GOLD_INGOT)
-            .setName(Text.literal("$label: ${items.size} stack${if (items.size == 1) "" else "s"}").formatted(Formatting.GOLD, Formatting.BOLD))
-            .addLoreLine(Text.literal("Click to see every item.").formatted(Formatting.GRAY))
-            .setCallback { _, _, _ ->
+            .setName(Component.literal("$label: ${items.size} stack${if (items.size == 1) "" else "s"}").withStyle(ChatFormatting.GOLD, ChatFormatting.BOLD))
+            .addLoreLine(Component.literal("Click to see every item.").withStyle(ChatFormatting.GRAY))
+            .setCallback { _, _, _, _ ->
                 beforeView()
-                val list = SimpleGui(ScreenHandlerType.GENERIC_9X6, viewer, false)
-                list.title = Text.literal(label)
+                val list = SimpleGui(MenuType.GENERIC_9x6, viewer, false)
+                list.title = Component.literal(label)
                 items.take(53).forEachIndexed { i, stack -> list.setSlot(i, GuiElementBuilder.from(stack.copy())) }
-                list.setSlot(53, GuiElementBuilder(Items.ARROW).setName(Text.literal("Back").formatted(Formatting.YELLOW))
-                    .setCallback { _, _, _ -> reopen() })
+                list.setSlot(53, GuiElementBuilder(Items.ARROW).setName(Component.literal("Back").withStyle(ChatFormatting.YELLOW))
+                    .setCallback { _, _, _, _ -> reopen() })
                 list.open()
             }
     }
@@ -599,24 +604,24 @@ class DuelLobby(val matchup: Matchup, private val server: MinecraftServer, creat
      * Everything a player holds, as (item, total count) pairs, ignoring which slot it's in. Includes cursor stacks and the
      * 2x2 crafting grid so picking an item up with the mouse doesn't count as a change.
      */
-    private fun itemSignature(player: ServerPlayerEntity): List<Pair<ItemStack, Int>> {
+    private fun itemSignature(player: ServerPlayer): List<Pair<ItemStack, Int>> {
         val out = ArrayList<Pair<ItemStack, Int>>()
         fun add(stack: ItemStack) {
             if (stack.isEmpty) return
-            val i = out.indexOfFirst { ItemStack.areItemsAndComponentsEqual(it.first, stack) }
+            val i = out.indexOfFirst { ItemStack.isSameItemSameComponents(it.first, stack) }
             if (i >= 0) out[i] = out[i].first to out[i].second + stack.count else out += stack.copyWithCount(1) to stack.count
         }
         val inv = player.inventory
-        for (i in 0 until inv.size()) add(inv.getStack(i))
-        add(player.currentScreenHandler.cursorStack)
-        if (player.currentScreenHandler !== player.playerScreenHandler) add(player.playerScreenHandler.cursorStack)
-        val grid = player.playerScreenHandler.craftingInput
-        for (i in 0 until grid.size()) add(grid.getStack(i))
+        for (i in 0 until inv.getContainerSize()) add(inv.getItem(i))
+        add(player.containerMenu.carried)
+        if (player.containerMenu !== player.inventoryMenu) add(player.inventoryMenu.carried)
+        val grid = player.inventoryMenu.craftSlots
+        for (i in 0 until grid.getContainerSize()) add(grid.getItem(i))
         return out
     }
 
     private fun sameItems(x: List<Pair<ItemStack, Int>>, y: List<Pair<ItemStack, Int>>): Boolean =
-        x.size == y.size && x.all { (stack, count) -> y.any { ItemStack.areItemsAndComponentsEqual(it.first, stack) && it.second == count } }
+        x.size == y.size && x.all { (stack, count) -> y.any { ItemStack.isSameItemSameComponents(it.first, stack) && it.second == count } }
 
     // Shared
 
@@ -624,7 +629,7 @@ class DuelLobby(val matchup: Matchup, private val server: MinecraftServer, creat
         // Esc'd out of a sub-menu: put them back on the main menu.
         for (uuid in inSubMenu.toList()) {
             val p = player(uuid) ?: continue
-            if (p.currentScreenHandler === p.playerScreenHandler) backToMain(uuid)
+            if (p.containerMenu === p.inventoryMenu) backToMain(uuid)
         }
 
         when (stage) {
@@ -648,7 +653,7 @@ class DuelLobby(val matchup: Matchup, private val server: MinecraftServer, creat
                 if ((now - stageStartTick) % 20 == 0) {
                     val dots = ".".repeat(((now - stageStartTick) / 20) % 3 + 1)
                     val what = if (settings.kit != null) "Getting the map ready" else "Finding a spot in the wild"
-                    allPlayers().forEach { it.sendMessage(Text.literal("🔎 $what$dots").formatted(Formatting.AQUA), true) }
+                    allPlayers().forEach { it.sendSystemMessage(Component.literal("🔎 $what$dots").withStyle(ChatFormatting.AQUA), true) }
                 }
             }
         }
@@ -672,7 +677,7 @@ class DuelLobby(val matchup: Matchup, private val server: MinecraftServer, creat
                 val p = player(uuid) ?: continue
                 guis[uuid]?.let { if (it.isOpen) it.close() }
                 // A sub-menu (picker, inventory view) is open instead of the main menu.
-                if (uuid in inSubMenu && p.currentScreenHandler !== p.playerScreenHandler) p.closeHandledScreen()
+                if (uuid in inSubMenu && p.containerMenu !== p.inventoryMenu) p.closeContainer()
             }
         } finally {
             closingOnPurpose = false
@@ -681,16 +686,16 @@ class DuelLobby(val matchup: Matchup, private val server: MinecraftServer, creat
         inSubMenu.clear()
     }
 
-    fun notifyAll(text: Text) = members.forEach { player(it)?.sendMessage(text) }
+    fun notifyAll(text: Component) = members.forEach { player(it)?.sendSystemMessage(text) }
 
-    private fun mainGui(viewer: ServerPlayerEntity, type: ScreenHandlerType<*>, title: String): SimpleGui {
+    private fun mainGui(viewer: ServerPlayer, type: MenuType<*>, title: String): SimpleGui {
         val gui = object : SimpleGui(type, viewer, false) {
-            override fun onClose() {
+            override fun onPlayerClose(success: Boolean) {
                 if (closingOnPurpose || viewer.uuid in inSubMenu) return
                 DuelManager.cancelLobby(this@DuelLobby, "${viewer.name.string} closed the menu", blame = listOf(viewer.uuid))
             }
         }
-        gui.title = Text.literal(title)
+        gui.title = Component.literal(title)
         return gui
     }
 

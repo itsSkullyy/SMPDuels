@@ -14,17 +14,17 @@ import io.github.skullyy.smpduels.model.Stakes
 import io.github.skullyy.smpduels.model.WinCondition
 import io.github.skullyy.smpduels.wild.WildManager
 import java.util.UUID
-import net.minecraft.entity.player.PlayerEntity
-import net.minecraft.server.network.ServerPlayerEntity
-import net.minecraft.sound.SoundEvents
-import net.minecraft.text.HoverEvent
-import net.minecraft.text.Text
-import net.minecraft.util.Formatting
+import net.minecraft.world.entity.player.Player
+import net.minecraft.server.level.ServerPlayer
+import net.minecraft.sounds.SoundEvents
+import net.minecraft.network.chat.HoverEvent
+import net.minecraft.network.chat.Component
+import net.minecraft.ChatFormatting
 
 // Challenges from request to teleport: sending, accepting, the Ready Up lobby, and the inventory lock while one is pending.
 
 /** Why [sender] can't challenge [target] right now, or null. A counter-offer skips the target's toggle and the cooldown. */
-internal fun DuelManager.requestError(sender: ServerPlayerEntity, target: ServerPlayerEntity, isCounter: Boolean): String? = when {
+internal fun DuelManager.requestError(sender: ServerPlayer, target: ServerPlayer, isCounter: Boolean): String? = when {
     sender.uuid == target.uuid -> "You can't duel yourself."
     paused -> "Duels are paused by an admin right now."
     !arenaAvailable() && !WildManager.enabled() -> "Duels aren't set up on this server yet. Ask an admin."
@@ -47,7 +47,7 @@ fun DuelManager.availableLocations(): List<DuelLocation> = buildList {
 
 /** Why [location] can't be used right now, or null. */
 /** Wild duels: the per-player cooldown after one was called off, and the server-wide caps. */
-fun DuelManager.wildLimitError(location: DuelLocation, a: ServerPlayerEntity, b: ServerPlayerEntity?): String? {
+fun DuelManager.wildLimitError(location: DuelLocation, a: ServerPlayer, b: ServerPlayer?): String? {
     if (location != DuelLocation.WILD) return null
     for (p in listOfNotNull(a, b)) {
         val until = wildCooldownUntil[p.uuid] ?: continue
@@ -71,34 +71,34 @@ fun DuelManager.locationError(location: DuelLocation): String? = when (location)
 }
 
 /** `/duel <player>`: open the setup menu, failing fast if the challenge couldn't be sent anyway. */
-fun DuelManager.openSetup(sender: ServerPlayerEntity, target: ServerPlayerEntity) {
-    requestError(sender, target, false)?.let { return sender.sendMessage(DuelText.error(it)) }
+fun DuelManager.openSetup(sender: ServerPlayer, target: ServerPlayer) {
+    requestError(sender, target, false)?.let { return sender.sendSystemMessage(DuelText.error(it)) }
     val defaults = DuelSettings(location = availableLocations().first(), timeLimitMinutes = config.defaultTimeLimitMinutes)
     DuelMenus.openSetup(sender, target.uuid, target.name.string, defaults)
 }
 
-fun DuelManager.sendRequest(sender: ServerPlayerEntity, target: ServerPlayerEntity, settings: DuelSettings, counterOf: DuelRequest?) {
+fun DuelManager.sendRequest(sender: ServerPlayer, target: ServerPlayer, settings: DuelSettings, counterOf: DuelRequest?) {
     // Only a counter to a request that is still pending counts as one.
     val counter = counterOf?.takeIf { it in requests && it.sender == target.uuid && it.target == sender.uuid }
     if (counterOf != null && counter == null) {
-        return sender.sendMessage(DuelText.error("${target.name.string}'s request is no longer pending."))
+        return sender.sendSystemMessage(DuelText.error("${target.name.string}'s request is no longer pending."))
     }
-    requestError(sender, target, counter != null)?.let { return sender.sendMessage(DuelText.error(it)) }
-    locationError(settings.location)?.let { return sender.sendMessage(DuelText.error(it)) }
-    wildLimitError(settings.location, sender, null)?.let { return sender.sendMessage(DuelText.error(it)) }
+    requestError(sender, target, counter != null)?.let { return sender.sendSystemMessage(DuelText.error(it)) }
+    locationError(settings.location)?.let { return sender.sendSystemMessage(DuelText.error(it)) }
+    wildLimitError(settings.location, sender, null)?.let { return sender.sendSystemMessage(DuelText.error(it)) }
     if (settings.winCondition != WinCondition.DEATH && "totem" in settings.bans) {
-        return sender.sendMessage(DuelText.error("Totems are banned, so the win condition has to be To the death."))
+        return sender.sendSystemMessage(DuelText.error("Totems are banned, so the win condition has to be To the death."))
     }
     if (settings.restocks && (!config.restocksEnabled || settings.kit != null)) {
-        return sender.sendMessage(DuelText.error(if (settings.kit != null) "Restocks are for own-inventory duels only." else "Restocks are disabled on this server."))
+        return sender.sendSystemMessage(DuelText.error(if (settings.kit != null) "Restocks are for own-inventory duels only." else "Restocks are disabled on this server."))
     }
-    if (settings.stakes == Stakes.LOOT && !config.lootEnabled) return sender.sendMessage(DuelText.error("Loot duels are disabled on this server."))
-    if (settings.stakes == Stakes.HARDCORE && !DuelHardcore.available(server)) return sender.sendMessage(DuelText.error("Hardcore duels aren't available on this server."))
-    settings.kit?.let { kit -> KitMaps.unavailableReason(kit)?.let { return sender.sendMessage(DuelText.error(it)) } }
+    if (settings.stakes == Stakes.LOOT && !config.lootEnabled) return sender.sendSystemMessage(DuelText.error("Loot duels are disabled on this server."))
+    if (settings.stakes == Stakes.HARDCORE && !DuelHardcore.available(server)) return sender.sendSystemMessage(DuelText.error("Hardcore duels aren't available on this server."))
+    settings.kit?.let { kit -> KitMaps.unavailableReason(kit)?.let { return sender.sendSystemMessage(DuelText.error(it)) } }
     if (settings.kit != null && (settings.stakes != Stakes.KEEP || (settings.wager && !config.kitWagersEnabled))) {
-        return sender.sendMessage(DuelText.error("Kit duels are always Keep inventories" + if (!config.kitWagersEnabled) ", with no wager." else "."))
+        return sender.sendSystemMessage(DuelText.error("Kit duels are always Keep inventories" + if (!config.kitWagersEnabled) ", with no wager." else "."))
     }
-    if (settings.wager && !config.wagersEnabled) return sender.sendMessage(DuelText.error("Wagers are disabled on this server."))
+    if (settings.wager && !config.wagersEnabled) return sender.sendSystemMessage(DuelText.error("Wagers are disabled on this server."))
 
     if (counter != null) requests.remove(counter)
     val request = DuelRequest(sender.uuid, sender.name.string, target.uuid, target.name.string, settings, now)
@@ -107,55 +107,55 @@ fun DuelManager.sendRequest(sender: ServerPlayerEntity, target: ServerPlayerEnti
 
     val senderName = sender.name.string
     val headline = if (counter != null) "$senderName sent a counter-offer to your duel!" else "$senderName challenged you to a duel!"
-    target.sendMessage(DuelText.prefixed(Text.literal(headline).formatted(Formatting.YELLOW, Formatting.BOLD)))
-    target.sendMessage(
-        Text.literal("   " + settings.summary()).formatted(Formatting.GRAY).styled {
-            it.withHoverEvent(HoverEvent.ShowText(Text.literal(settings.winCondition.explanation)))
+    target.sendSystemMessage(DuelText.prefixed(Component.literal(headline).withStyle(ChatFormatting.YELLOW, ChatFormatting.BOLD)))
+    target.sendSystemMessage(
+        Component.literal("   " + settings.summary()).withStyle(ChatFormatting.GRAY).withStyle {
+            it.withHoverEvent(HoverEvent.ShowText(Component.literal(settings.winCondition.explanation)))
         }
     )
     if (settings.stakes == Stakes.LOOT) {
-        target.sendMessage(Text.literal("   ⚠ LOOT DUEL: the loser loses everything they're carrying.").formatted(Formatting.RED, Formatting.BOLD))
+        target.sendSystemMessage(Component.literal("   ⚠ LOOT DUEL: the loser loses everything they're carrying.").withStyle(ChatFormatting.RED, ChatFormatting.BOLD))
     }
     if (settings.stakes == Stakes.HARDCORE) {
-        target.sendMessage(Text.literal("   ☠ HARDCORE DUEL: the loser loses everything they're carrying AND ${DuelHardcore.fate()}.").formatted(Formatting.DARK_RED, Formatting.BOLD))
+        target.sendSystemMessage(Component.literal("   ☠ HARDCORE DUEL: the loser loses everything they're carrying AND ${DuelHardcore.fate()}.").withStyle(ChatFormatting.DARK_RED, ChatFormatting.BOLD))
     }
-    target.sendMessage(Text.literal("   ⚖ " + DuelStats.ratedPreview(server, target, sender)).formatted(Formatting.DARK_GRAY))
+    target.sendSystemMessage(Component.literal("   ⚖ " + DuelStats.ratedPreview(server, target, sender)).withStyle(ChatFormatting.DARK_GRAY))
     if (settings.wager) {
-        target.sendMessage(Text.literal("   ⚖ Wager: you both put items on a table first. Winner takes both.").formatted(Formatting.GOLD))
+        target.sendSystemMessage(Component.literal("   ⚖ Wager: you both put items on a table first. Winner takes both.").withStyle(ChatFormatting.GOLD))
     }
-    target.sendMessage(
-        Text.literal("   ")
-            .append(DuelText.button("✔ Accept", Formatting.GREEN, "/duel accept $senderName", "Accept the duel"))
-            .append(Text.literal("  "))
-            .append(DuelText.button("👁 View", Formatting.AQUA, "/duel view $senderName", "See the rules and both kits"))
-            .append(Text.literal("  "))
-            .append(DuelText.button("✖ Decline", Formatting.RED, "/duel decline $senderName", "Decline the duel"))
-            .append(Text.literal("  expires in ${config.requestTimeoutSeconds}s").formatted(Formatting.DARK_GRAY))
+    target.sendSystemMessage(
+        Component.literal("   ")
+            .append(DuelText.button("✔ Accept", ChatFormatting.GREEN, "/duel accept $senderName", "Accept the duel"))
+            .append(Component.literal("  "))
+            .append(DuelText.button("👁 View", ChatFormatting.AQUA, "/duel view $senderName", "See the rules and both kits"))
+            .append(Component.literal("  "))
+            .append(DuelText.button("✖ Decline", ChatFormatting.RED, "/duel decline $senderName", "Decline the duel"))
+            .append(Component.literal("  expires in ${config.requestTimeoutSeconds}s").withStyle(ChatFormatting.DARK_GRAY))
     )
-    DuelText.sound(target, SoundEvents.BLOCK_NOTE_BLOCK_PLING, 1.5f)
+    DuelText.sound(target, SoundEvents.NOTE_BLOCK_PLING, 1.5f)
 
-    sender.sendMessage(
+    sender.sendSystemMessage(
         DuelText.info(if (counter != null) "Counter-offer sent to ${target.name.string}. " else "Duel request sent to ${target.name.string}. ")
-            .append(DuelText.button("Cancel", Formatting.GRAY, "/duel cancel", "Withdraw your request"))
+            .append(DuelText.button("Cancel", ChatFormatting.GRAY, "/duel cancel", "Withdraw your request"))
     )
-    sender.sendMessage(Text.literal("   🔒 Your inventory is locked until they answer: no dropping, picking up or containers.").formatted(Formatting.DARK_GRAY))
-    DuelBans.warning(sender, settings, self = true)?.let { sender.sendMessage(Text.literal("   ⚠ $it").formatted(Formatting.GOLD)) }
-    DuelBans.warning(target, settings, self = true)?.let { target.sendMessage(Text.literal("   ⚠ $it").formatted(Formatting.GOLD)) }
+    sender.sendSystemMessage(Component.literal("   🔒 Your inventory is locked until they answer: no dropping, picking up or containers.").withStyle(ChatFormatting.DARK_GRAY))
+    DuelBans.warning(sender, settings, self = true)?.let { sender.sendSystemMessage(Component.literal("   ⚠ $it").withStyle(ChatFormatting.GOLD)) }
+    DuelBans.warning(target, settings, self = true)?.let { target.sendSystemMessage(Component.literal("   ⚠ $it").withStyle(ChatFormatting.GOLD)) }
 }
 
 /** `/duel view [player]` and the chat [View] button. */
-fun DuelManager.viewRequest(target: ServerPlayerEntity, senderName: String?) {
+fun DuelManager.viewRequest(target: ServerPlayer, senderName: String?) {
     val request = findIncoming(target, senderName)
-        ?: return target.sendMessage(DuelText.error(
+        ?: return target.sendSystemMessage(DuelText.error(
             if (senderName == null) "You have no pending duel requests." else "No pending duel request from $senderName."
         ))
     DuelMenus.openRequestView(target, request)
 }
 
-fun DuelManager.openCounterOffer(target: ServerPlayerEntity, request: DuelRequest) {
+fun DuelManager.openCounterOffer(target: ServerPlayer, request: DuelRequest) {
     if (request !in requests) {
-        target.closeHandledScreen()
-        return target.sendMessage(DuelText.error("${request.senderName}'s request is no longer pending."))
+        target.closeContainer()
+        return target.sendSystemMessage(DuelText.error("${request.senderName}'s request is no longer pending."))
     }
     DuelMenus.openSetup(target, request.sender, request.senderName, request.settings, counterOf = request)
 }
@@ -163,20 +163,20 @@ fun DuelManager.openCounterOffer(target: ServerPlayerEntity, request: DuelReques
 fun DuelManager.secondsUntilExpiry(request: DuelRequest): Int =
     ((request.createdTick + config.requestTimeoutSeconds * 20 - now + 19) / 20).coerceAtLeast(0)
 
-internal fun DuelManager.findIncoming(target: ServerPlayerEntity, senderName: String?): DuelRequest? =
+internal fun DuelManager.findIncoming(target: ServerPlayer, senderName: String?): DuelRequest? =
     requests.filter { it.target == target.uuid }
         .filter { senderName == null || it.senderName.equals(senderName, ignoreCase = true) }
         .maxByOrNull { it.createdTick }
 
-fun DuelManager.accept(target: ServerPlayerEntity, senderName: String?, confirmed: Boolean = false, hardcoreConfirmed: Boolean = false) {
+fun DuelManager.accept(target: ServerPlayer, senderName: String?, confirmed: Boolean = false, hardcoreConfirmed: Boolean = false) {
     val request = findIncoming(target, senderName)
-        ?: return target.sendMessage(DuelText.error(
+        ?: return target.sendSystemMessage(DuelText.error(
             if (senderName == null) "You have no pending duel requests." else "No pending duel request from $senderName."
         ))
     val sender = player(request.sender)
     if (sender == null) {
         requests.remove(request)
-        return target.sendMessage(DuelText.error("${request.senderName} is no longer online."))
+        return target.sendSystemMessage(DuelText.error("${request.senderName} is no longer online."))
     }
 
     // Keep the request when the problem is temporary, so they can click Accept again.
@@ -188,21 +188,21 @@ fun DuelManager.accept(target: ServerPlayerEntity, senderName: String?, confirme
         else -> eligibilityError(target, true) ?: eligibilityError(sender, false)
             ?: wildLimitError(request.settings.location, target, sender)
     }
-    if (temporary != null) return target.sendMessage(DuelText.error(temporary))
+    if (temporary != null) return target.sendSystemMessage(DuelText.error(temporary))
 
     if (request.settings.stakes.takesLoot && !confirmed) {
-        target.sendMessage(
-            DuelText.prefixed(Text.literal("This is a ${if (request.settings.stakes == Stakes.HARDCORE) "HARDCORE" else "LOOT"} duel: " +
-                "if you lose, ${request.senderName} takes everything you're carrying. ").formatted(Formatting.RED))
-                .append(DuelText.button("Confirm accept", Formatting.RED, "/duel accept ${request.senderName} confirm", "Accept the duel"))
+        target.sendSystemMessage(
+            DuelText.prefixed(Component.literal("This is a ${if (request.settings.stakes == Stakes.HARDCORE) "HARDCORE" else "LOOT"} duel: " +
+                "if you lose, ${request.senderName} takes everything you're carrying. ").withStyle(ChatFormatting.RED))
+                .append(DuelText.button("Confirm accept", ChatFormatting.RED, "/duel accept ${request.senderName} confirm", "Accept the duel"))
         )
         return
     }
     if (request.settings.stakes == Stakes.HARDCORE && !hardcoreConfirmed) {
-        target.sendMessage(
-            DuelText.prefixed(Text.literal("☠ Last warning: if you lose, you ${DuelHardcore.fateForYou()}. ").formatted(Formatting.DARK_RED,
-                Formatting.BOLD))
-                .append(DuelText.button("I understand, accept", Formatting.DARK_RED, "/duel accept ${request.senderName} hardcore",
+        target.sendSystemMessage(
+            DuelText.prefixed(Component.literal("☠ Last warning: if you lose, you ${DuelHardcore.fateForYou()}. ").withStyle(ChatFormatting.DARK_RED,
+                ChatFormatting.BOLD))
+                .append(DuelText.button("I understand, accept", ChatFormatting.DARK_RED, "/duel accept ${request.senderName} hardcore",
                     "Accept the hardcore duel"))
         )
         return
@@ -252,7 +252,7 @@ internal fun DuelManager.beginLobby(matchup: Matchup, givenSlot: KitMaps.Slot? =
     val slot = if (kit != null) givenSlot ?: KitMaps.reserve(kit) else null
     if (kit != null && slot == null) {
         val msg = DuelText.error(KitMaps.unavailableReason(kit) ?: "Every copy of the ${KitManager.name(kit)} maps is in use right now. Try again in a moment.")
-        matchup.uuids.mapNotNull(::player).forEach { it.sendMessage(msg) }
+        matchup.uuids.mapNotNull(::player).forEach { it.sendSystemMessage(msg) }
         return
     }
     val lobby = DuelLobby(matchup, server, now)
@@ -326,7 +326,7 @@ fun DuelManager.cancelLobby(lobby: DuelLobby, reason: String, serverFault: Boole
     // Wagers already locked into escrow (after the wager table, during Ready Up) go back too.
     refundWagers(lobby.members)
     lobby.notifyAll(DuelText.error("Duel cancelled: $reason."))
-    lobby.allPlayers().forEach { DuelText.sound(it, SoundEvents.BLOCK_NOTE_BLOCK_BASS, 0.6f) }
+    lobby.allPlayers().forEach { DuelText.sound(it, SoundEvents.NOTE_BLOCK_BASS, 0.6f) }
     if (lobby.matchup.quick) DuelQuick.onLobbyCancelled(lobby.matchup, blame, serverFault)
     if (lobby.matchup.kitQueue != null) KitQueue.onLobbyCancelled(lobby.matchup, blame, serverFault)
 }
@@ -344,7 +344,7 @@ internal fun DuelManager.removeLobby(lobby: DuelLobby) {
 
 internal fun DuelManager.refundWagers(players: Collection<UUID>) = players.forEach { DuelStakes.refundEscrow(server, it) }
 
-internal fun DuelManager.eligibilityErrorIgnoringLobby(player: ServerPlayerEntity, self: Boolean): String? {
+internal fun DuelManager.eligibilityErrorIgnoringLobby(player: ServerPlayer, self: Boolean): String? {
     val lobby = lobbyByPlayer.remove(player.uuid)
     try {
         return eligibilityError(player, self)
@@ -364,22 +364,22 @@ fun DuelManager.inventoryLock(uuid: UUID): InventoryLock? {
 }
 
 /** Tells a locked player why something was blocked, at most every 2 seconds. */
-fun DuelManager.lockNotice(player: ServerPlayerEntity, what: String) {
+fun DuelManager.lockNotice(player: ServerPlayer, what: String) {
     val last = lockNoticeAt[player.uuid]
     if (last != null && now - last < 40) return
     lockNoticeAt[player.uuid] = now
     when (inventoryLock(player.uuid)) {
-        InventoryLock.PENDING_REQUEST -> player.sendMessage(
+        InventoryLock.PENDING_REQUEST -> player.sendSystemMessage(
             DuelText.error("🔒 $what: your inventory is locked while your duel request is pending. ")
-                .append(DuelText.button("Cancel request", Formatting.GRAY, "/duel cancel", "Withdraw your request and unlock"))
+                .append(DuelText.button("Cancel request", ChatFormatting.GRAY, "/duel cancel", "Withdraw your request and unlock"))
         )
-        InventoryLock.WAGER, InventoryLock.READY_UP -> player.sendMessage(DuelText.error("🔒 $what: your inventory is locked while setting up the duel."), true)
+        InventoryLock.WAGER, InventoryLock.READY_UP -> player.sendSystemMessage(DuelText.error("🔒 $what: your inventory is locked while setting up the duel."), true)
         null -> {}
     }
 }
 
 /** From the drop mixin. Returns true if the drop must be blocked. Dropping during Ready Up cancels the duel. */
-fun DuelManager.onDropAttempt(player: ServerPlayerEntity): Boolean {
+fun DuelManager.onDropAttempt(player: ServerPlayer): Boolean {
     when (inventoryLock(player.uuid) ?: return false) {
         InventoryLock.READY_UP -> lobbyByPlayer[player.uuid]?.let { cancelLobby(it, "${player.name.string} tried to drop an item", blame = listOf(player.uuid)) }
         else -> lockNotice(player, "Can't drop items")
@@ -388,28 +388,28 @@ fun DuelManager.onDropAttempt(player: ServerPlayerEntity): Boolean {
 }
 
 /** From the pickup mixins. Pickups are blocked rather than cancelling, so nobody can cancel your duel by throwing items at you. */
-fun DuelManager.blocksPickup(player: PlayerEntity): Boolean = player is ServerPlayerEntity && inventoryLock(player.uuid) != null
+fun DuelManager.blocksPickup(player: Player): Boolean = player is ServerPlayer && inventoryLock(player.uuid) != null
 
-fun DuelManager.decline(target: ServerPlayerEntity, senderName: String?) {
+fun DuelManager.decline(target: ServerPlayer, senderName: String?) {
     val request = findIncoming(target, senderName)
-        ?: return target.sendMessage(DuelText.error("You have no pending duel requests to decline."))
+        ?: return target.sendSystemMessage(DuelText.error("You have no pending duel requests to decline."))
     requests.remove(request)
-    target.sendMessage(DuelText.info("Declined ${request.senderName}'s duel request."))
-    player(request.sender)?.sendMessage(DuelText.error("${target.name.string} declined your duel request."))
+    target.sendSystemMessage(DuelText.info("Declined ${request.senderName}'s duel request."))
+    player(request.sender)?.sendSystemMessage(DuelText.error("${target.name.string} declined your duel request."))
 }
 
-fun DuelManager.cancelOutgoing(sender: ServerPlayerEntity) {
+fun DuelManager.cancelOutgoing(sender: ServerPlayer) {
     if (DuelTeams.cancel(sender)) return
     val mine = requests.filter { it.sender == sender.uuid }
-    if (mine.isEmpty()) return sender.sendMessage(DuelText.error("You have no outgoing duel requests."))
+    if (mine.isEmpty()) return sender.sendSystemMessage(DuelText.error("You have no outgoing duel requests."))
     requests.removeAll(mine.toSet())
-    mine.forEach { player(it.target)?.sendMessage(DuelText.info("${sender.name.string} withdrew their duel request.")) }
-    sender.sendMessage(DuelText.info("Duel request withdrawn."))
+    mine.forEach { player(it.target)?.sendSystemMessage(DuelText.info("${sender.name.string} withdrew their duel request.")) }
+    sender.sendSystemMessage(DuelText.info("Duel request withdrawn."))
 }
 
-fun DuelManager.toggleRequests(player: ServerPlayerEntity) {
+fun DuelManager.toggleRequests(player: ServerPlayer) {
     val enabled = state().toggleRequests(player.uuid)
-    player.sendMessage(DuelText.info(if (enabled) "You will now receive duel requests." else "You will no longer receive duel requests."))
+    player.sendSystemMessage(DuelText.info(if (enabled) "You will now receive duel requests." else "You will no longer receive duel requests."))
 }
 
 /** Drops every request involving [uuid], telling the other side why. */
@@ -419,6 +419,6 @@ fun DuelManager.dropRequestsInvolving(uuid: UUID, reason: String) {
     for (r in affected) {
         val otherId = if (r.sender == uuid) r.target else r.sender
         val name = if (r.sender == uuid) r.senderName else r.targetName
-        player(otherId)?.sendMessage(DuelText.info("Duel request with $name cancelled: $reason."))
+        player(otherId)?.sendSystemMessage(DuelText.info("Duel request with $name cancelled: $reason."))
     }
 }

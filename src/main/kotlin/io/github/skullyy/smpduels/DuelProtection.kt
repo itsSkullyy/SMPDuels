@@ -2,22 +2,22 @@ package io.github.skullyy.smpduels
 
 import io.github.skullyy.smpduels.model.DuelPhase
 import java.util.UUID
-import net.minecraft.entity.Entity
-import net.minecraft.entity.LivingEntity
-import net.minecraft.entity.Tameable
-import net.minecraft.entity.damage.DamageSource
-import net.minecraft.entity.damage.DamageTypes
-import net.minecraft.entity.effect.StatusEffectCategory
-import net.minecraft.entity.effect.StatusEffectInstance
-import net.minecraft.entity.projectile.ProjectileEntity
-import net.minecraft.server.network.ServerPlayerEntity
-import net.minecraft.server.world.ServerWorld
-import net.minecraft.text.Text
-import net.minecraft.util.Formatting
-import net.minecraft.util.math.BlockPos
-import net.minecraft.util.math.Vec3d
-import net.minecraft.world.GameMode
-import net.minecraft.world.World
+import net.minecraft.world.entity.Entity
+import net.minecraft.world.entity.LivingEntity
+import net.minecraft.world.entity.OwnableEntity
+import net.minecraft.world.damagesource.DamageSource
+import net.minecraft.world.damagesource.DamageTypes
+import net.minecraft.world.effect.MobEffectCategory
+import net.minecraft.world.effect.MobEffectInstance
+import net.minecraft.world.entity.projectile.Projectile
+import net.minecraft.server.level.ServerPlayer
+import net.minecraft.server.level.ServerLevel
+import net.minecraft.network.chat.Component
+import net.minecraft.ChatFormatting
+import net.minecraft.core.BlockPos
+import net.minecraft.world.phys.Vec3
+import net.minecraft.world.level.GameType
+import net.minecraft.world.level.Level
 
 /**
  * Server mode rules (DuelConfig.serverMode).
@@ -37,15 +37,15 @@ object DuelProtection {
     fun peaceful(): Boolean = config.serverMode == ServerMode.PEACEFUL
 
     /** The player behind [entity]: the player themselves, a projectile's owner, or a pet's owner. */
-    fun responsible(entity: Entity?): ServerPlayerEntity? = when (entity) {
-        is ServerPlayerEntity -> entity
-        is ProjectileEntity -> entity.owner as? ServerPlayerEntity
-        is Tameable -> entity.owner as? ServerPlayerEntity
+    fun responsible(entity: Entity?): ServerPlayer? = when (entity) {
+        is ServerPlayer -> entity
+        is Projectile -> entity.owner as? ServerPlayer
+        is OwnableEntity -> entity.owner as? ServerPlayer
         else -> null
     }
 
     /** True if [causer] may not harm [victim] in any way (damage, knockback, pulls, harmful effects, lightning). */
-    fun blocks(victim: ServerPlayerEntity, causer: ServerPlayerEntity?): Boolean {
+    fun blocks(victim: ServerPlayer, causer: ServerPlayer?): Boolean {
         if (causer == null || causer.uuid == victim.uuid) return false
         val victimDuel = DuelManager.duelOf(victim.uuid)
         val causerDuel = DuelManager.duelOf(causer.uuid)
@@ -59,12 +59,12 @@ object DuelProtection {
     }
 
     /** From the status-effect mixin: refuse banned effects for duelists, and harmful effects [blocks] says no to. */
-    fun blocksEffect(target: LivingEntity, effect: StatusEffectInstance, source: Entity?): Boolean {
-        val victim = target as? ServerPlayerEntity ?: return false
+    fun blocksEffect(target: LivingEntity, effect: MobEffectInstance, source: Entity?): Boolean {
+        val victim = target as? ServerPlayer ?: return false
         DuelManager.duelOf(victim.uuid)?.let { duel ->
-            if (DuelBans.forSettings(duel.settings).effectBanned(effect.effectType)) return true
+            if (DuelBans.forSettings(duel.settings).effectBanned(effect.effect)) return true
         }
-        if (effect.effectType.value().category != StatusEffectCategory.HARMFUL) return false
+        if (effect.effect.value().category != MobEffectCategory.HARMFUL) return false
         return blocks(victim, responsible(source))
     }
 
@@ -74,35 +74,35 @@ object DuelProtection {
      * Anchor and bed explosions have no attacker in vanilla. Remember who just used one, so the explosion can be
      * blamed on them (and kept off everyone else) in PEACEFUL mode.
      */
-    private class Trigger(val uuid: UUID, val world: World, val pos: BlockPos, val tick: Int)
+    private class Trigger(val uuid: UUID, val world: Level, val pos: BlockPos, val tick: Int)
     private val triggers = ArrayList<Trigger>()
 
-    fun recordRespawnPointUse(player: ServerPlayerEntity, pos: BlockPos) {
-        val now = player.entityWorld.server?.ticks ?: return
+    fun recordRespawnPointUse(player: ServerPlayer, pos: BlockPos) {
+        val now = player.level().server?.tickCount ?: return
         triggers.removeIf { now - it.tick > 2 }
-        triggers += Trigger(player.uuid, player.entityWorld, pos.toImmutable(), now)
+        triggers += Trigger(player.uuid, player.level(), pos.immutable(), now)
     }
 
     /** Who set off the respawn-point explosion behind [source] (at [pos]), if anyone just did. */
-    fun respawnPointCauser(world: World, pos: Vec3d?, source: DamageSource?): ServerPlayerEntity? {
-        if (source == null || !source.isOf(DamageTypes.BAD_RESPAWN_POINT) || pos == null) return null
+    fun respawnPointCauser(world: Level, pos: Vec3?, source: DamageSource?): ServerPlayer? {
+        if (source == null || !source.`is`(DamageTypes.BAD_RESPAWN_POINT) || pos == null) return null
         val server = world.server ?: return null
-        val now = server.ticks
-        val hit = triggers.lastOrNull { it.world === world && now - it.tick <= 2 && it.pos.toCenterPos().squaredDistanceTo(pos) <= 9.0 } ?: return null
-        return server.playerManager.getPlayer(hit.uuid)
+        val now = server.tickCount
+        val hit = triggers.lastOrNull { it.world === world && now - it.tick <= 2 && Vec3.atCenterOf(it.pos).distanceToSqr(pos) <= 9.0 } ?: return null
+        return server.playerList.getPlayer(hit.uuid)
     }
 
     // Fire and lava near players (PEACEFUL)
 
     /** Why [player] may not start a fire or pour lava at [pos], or null. Only in PEACEFUL mode, outside duels. */
-    fun fireError(player: ServerPlayerEntity, pos: BlockPos): String? {
+    fun fireError(player: ServerPlayer, pos: BlockPos): String? {
         if (!peaceful() || DuelManager.duelOf(player.uuid) != null || player.isCreative) return null
         val reach = config.peacefulFireDistance.coerceAtLeast(0).toDouble()
         if (reach <= 0) return null
-        val center = pos.toCenterPos()
-        val near = player.entityWorld.players.firstOrNull {
-            it !== player && (it as? ServerPlayerEntity)?.gameMode.let { m -> m == GameMode.SURVIVAL || m == GameMode.ADVENTURE } &&
-                it.entityPos.squaredDistanceTo(center) <= reach * reach
+        val center = Vec3.atCenterOf(pos)
+        val near = player.level().players().firstOrNull {
+            it !== player && (it as? ServerPlayer)?.gameMode().let { m -> m == GameType.SURVIVAL || m == GameType.ADVENTURE } &&
+                it.position().distanceToSqr(center) <= reach * reach
         } ?: return null
         return "Too close to ${near.name.string} to use fire or lava here."
     }
@@ -110,17 +110,17 @@ object DuelProtection {
     // Combat logging (PVP)
 
     /** PVP mode: logging out while combat-tagged (outside a duel) can be punished with a normal death. */
-    fun onDisconnect(player: ServerPlayerEntity) {
+    fun onDisconnect(player: ServerPlayer) {
         if (peaceful() || config.combatLogPunishment != CombatLogPunishment.KILL) return
-        if (DuelManager.duelOf(player.uuid) != null || player.isDead || player.isCreative || player.isSpectator) return
+        if (DuelManager.duelOf(player.uuid) != null || player.isDeadOrDying || player.isCreative || player.isSpectator) return
         if (DuelManager.combatSecondsLeft(player.uuid) <= 0) return
-        val world = player.entityWorld as? ServerWorld ?: return
+        val world = player.level() as? ServerLevel ?: return
         player.kill(world)
-        world.server?.playerManager?.broadcast(
-            DuelText.prefixed(Text.literal("${player.name.string} logged out in combat and died.").formatted(Formatting.RED)), false)
+        world.server?.playerList?.broadcastSystemMessage(
+            DuelText.prefixed(Component.literal("${player.name.string} logged out in combat and died.").withStyle(ChatFormatting.RED)), false)
     }
 
     /** PVP mode: while combat-tagged, only the duel command whitelist works. */
-    fun commandBlockedByCombat(player: ServerPlayerEntity): Int =
+    fun commandBlockedByCombat(player: ServerPlayer): Int =
         if (peaceful() || DuelManager.duelOf(player.uuid) != null) 0 else DuelManager.combatSecondsLeft(player.uuid)
 }

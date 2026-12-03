@@ -5,22 +5,22 @@ import eu.pb4.sgui.api.gui.SimpleGui
 import io.github.skullyy.smpduels.model.Duel
 import io.github.skullyy.smpduels.model.DuelPhase
 import java.util.UUID
-import net.minecraft.block.Block
-import net.minecraft.block.Blocks
-import net.minecraft.block.EnderChestBlock
-import net.minecraft.block.ShulkerBoxBlock
-import net.minecraft.block.entity.ShulkerBoxBlockEntity
-import net.minecraft.item.ItemStack
-import net.minecraft.item.Items
-import net.minecraft.registry.RegistryKey
-import net.minecraft.screen.ScreenHandlerType
+import net.minecraft.world.level.block.Block
+import net.minecraft.world.level.block.Blocks
+import net.minecraft.world.level.block.EnderChestBlock
+import net.minecraft.world.level.block.ShulkerBoxBlock
+import net.minecraft.world.level.block.entity.ShulkerBoxBlockEntity
+import net.minecraft.world.item.ItemStack
+import net.minecraft.world.item.Items
+import net.minecraft.resources.ResourceKey
+import net.minecraft.world.inventory.MenuType
 import net.minecraft.server.MinecraftServer
-import net.minecraft.server.network.ServerPlayerEntity
-import net.minecraft.sound.SoundEvents
-import net.minecraft.text.Text
-import net.minecraft.util.Formatting
-import net.minecraft.util.math.BlockPos
-import net.minecraft.world.World
+import net.minecraft.server.level.ServerPlayer
+import net.minecraft.sounds.SoundEvents
+import net.minecraft.network.chat.Component
+import net.minecraft.ChatFormatting
+import net.minecraft.core.BlockPos
+import net.minecraft.world.level.Level
 
 /**
  * Restocks (a per-duel rule, own-inventory duels only): duelists may place shulker boxes and ender chests and open them
@@ -33,7 +33,7 @@ import net.minecraft.world.World
  *   a loser's boxes go to the winner like the rest of their inventory.
  */
 object DuelRestocks {
-    class Placed(val world: RegistryKey<World>, val pos: BlockPos, val owner: UUID, val ender: Boolean)
+    class Placed(val world: ResourceKey<Level>, val pos: BlockPos, val owner: UUID, val ender: Boolean)
     private class Pending(val duel: Duel, val placed: Placed, val tick: Int)
 
     private val config get() = Duels.config
@@ -45,18 +45,18 @@ object DuelRestocks {
     fun isRestockBlock(block: Block?): Boolean = block is ShulkerBoxBlock || block is EnderChestBlock
 
     /** A duelist is placing a shulker box / ender chest at [pos]; it's tracked once the block is really there (next tick). */
-    fun onPlaceAttempt(duel: Duel, player: ServerPlayerEntity, world: World, pos: BlockPos, block: Block) {
+    fun onPlaceAttempt(duel: Duel, player: ServerPlayer, world: Level, pos: BlockPos, block: Block) {
         val server = world.server ?: return
-        pending += Pending(duel, Placed(world.registryKey, pos.toImmutable(), player.uuid, block is EnderChestBlock), server.ticks)
+        pending += Pending(duel, Placed(world.dimension(), pos.immutable(), player.uuid, block is EnderChestBlock), server.tickCount)
     }
 
     fun tick(server: MinecraftServer) {
         if (pending.isEmpty()) return
-        val now = server.ticks
+        val now = server.tickCount
         val iter = pending.iterator()
         while (iter.hasNext()) {
             val p = iter.next()
-            val block = server.getWorld(p.placed.world)?.getBlockState(p.placed.pos)?.block
+            val block = server.getLevel(p.placed.world)?.getBlockState(p.placed.pos)?.block
             val live = p.duel.phase != DuelPhase.ENDING && p.duel in DuelManager.activeDuels()
             if (live && isRestockBlock(block) && (block is EnderChestBlock) == p.placed.ender) {
                 val list = placed.getOrPut(p.duel) { ArrayList() }
@@ -69,43 +69,43 @@ object DuelRestocks {
     }
 
     /** The tracked box at [pos] in [duel], if one is still there. */
-    fun at(duel: Duel, world: World, pos: BlockPos): Placed? {
-        val p = placed[duel]?.firstOrNull { it.world == world.registryKey && it.pos == pos } ?: return null
+    fun at(duel: Duel, world: Level, pos: BlockPos): Placed? {
+        val p = placed[duel]?.firstOrNull { it.world == world.dimension() && it.pos == pos } ?: return null
         val block = world.getBlockState(pos).block
         return if (isRestockBlock(block) && (block is EnderChestBlock) == p.ender) p else null
     }
 
-    fun mayUse(duel: Duel, player: ServerPlayerEntity, p: Placed): Boolean =
+    fun mayUse(duel: Duel, player: ServerPlayer, p: Placed): Boolean =
         p.owner == player.uuid || duel.sameTeam(p.owner, player.uuid)
 
     fun ownerName(duel: Duel, p: Placed): String = duel.get(p.owner)?.name ?: "someone"
 
     /** A take-only view of [player]'s ender chest: click a stack to move it into your inventory. */
-    fun openEnderChest(player: ServerPlayerEntity) {
+    fun openEnderChest(player: ServerPlayer) {
         val ec = player.enderChestInventory
-        val gui = SimpleGui(ScreenHandlerType.GENERIC_9X3, player, false)
-        gui.title = Text.literal("Ender chest · take only")
+        val gui = SimpleGui(MenuType.GENERIC_9x3, player, false)
+        gui.title = Component.literal("Ender chest · take only")
         lateinit var render: () -> Unit
         render = {
             for (i in 0 until 27) {
-                val stack = ec.getStack(i)
+                val stack = ec.getItem(i)
                 if (stack.isEmpty) {
                     gui.clearSlot(i)
                     continue
                 }
                 gui.setSlot(i, GuiElementBuilder.from(stack.copy())
-                    .addLoreLine(Text.empty())
-                    .addLoreLine(Text.literal("Click to take").formatted(Formatting.YELLOW))
-                    .setCallback { _, _, _ ->
-                        val current = ec.getStack(i)
+                    .addLoreLine(Component.empty())
+                    .addLoreLine(Component.literal("Click to take").withStyle(ChatFormatting.YELLOW))
+                    .setCallback { _, _, _, _ ->
+                        val current = ec.getItem(i)
                         if (current.isEmpty) return@setCallback render()
                         val give = current.copy()
-                        player.inventory.insertStack(give)
+                        player.inventory.add(give)
                         if (give.count == current.count) {
-                            player.sendMessage(DuelText.error("Your inventory is full."), true)
+                            player.sendSystemMessage(DuelText.error("Your inventory is full."), true)
                         } else {
-                            ec.setStack(i, give)
-                            DuelText.sound(player, SoundEvents.ENTITY_ITEM_PICKUP, 1.2f, 0.5f)
+                            ec.setItem(i, give)
+                            DuelText.sound(player, SoundEvents.ITEM_PICKUP, 1.2f, 0.5f)
                         }
                         render()
                     })
@@ -127,21 +127,21 @@ object DuelRestocks {
             val p = iter.next()
             if (owner != null && p.owner != owner) continue
             iter.remove()
-            val world = server.getWorld(p.world) ?: continue
+            val world = server.getLevel(p.world) ?: continue
             val state = world.getBlockState(p.pos)
             val stack = when {
                 p.ender && state.block is EnderChestBlock -> ItemStack(Items.ENDER_CHEST)
                 !p.ender && state.block is ShulkerBoxBlock -> {
                     val s = ItemStack(state.block.asItem())
                     (world.getBlockEntity(p.pos) as? ShulkerBoxBlockEntity)?.let { be ->
-                        s.applyComponentsFrom(be.createComponentMap())
-                        be.clear()
+                        s.applyComponents(be.collectComponents())
+                        be.clearContent()
                     }
                     s
                 }
                 else -> null
             } ?: continue
-            world.setBlockState(p.pos, Blocks.AIR.defaultState, 3)
+            world.setBlock(p.pos, Blocks.AIR.defaultBlockState(), 3)
             out.getOrPut(p.owner) { ArrayList() } += stack
         }
         if (list.isEmpty()) placed.remove(duel)
@@ -156,11 +156,11 @@ object DuelRestocks {
         val left = ArrayList<ItemStack>()
         for (item in items) {
             val give = item.copy()
-            player.inventory.insertStack(give)
+            player.inventory.add(give)
             if (!give.isEmpty) left += give
         }
-        player.playerScreenHandler.sendContentUpdates()
-        player.sendMessage(DuelText.info("Your placed ${if (items.size == 1) "box was" else "boxes were"} picked back up."))
+        player.inventoryMenu.broadcastChanges()
+        player.sendSystemMessage(DuelText.info("Your placed ${if (items.size == 1) "box was" else "boxes were"} picked back up."))
         if (left.isNotEmpty()) overflow(left)
     }
 

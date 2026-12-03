@@ -1,7 +1,7 @@
 package io.github.skullyy.smpduels
 
 import net.fabricmc.fabric.api.command.v2.CommandRegistrationCallback
-import net.fabricmc.fabric.api.entity.event.v1.ServerEntityWorldChangeEvents
+import net.fabricmc.fabric.api.entity.event.v1.ServerEntityLevelChangeEvents
 import net.fabricmc.fabric.api.entity.event.v1.ServerPlayerEvents
 import net.fabricmc.fabric.api.event.lifecycle.v1.ServerLifecycleEvents
 import net.fabricmc.fabric.api.event.lifecycle.v1.ServerTickEvents
@@ -37,6 +37,6 @@ object Duels {
         ServerPlayConnectionEvents.DISCONNECT.register { handler, _ -> DuelManager.onDisconnect(handler.player) }
         // The client drops packet-only entities (placed leaderboards) on respawn and dimension change: resend them.
         ServerPlayerEvents.AFTER_RESPAWN.register { _, newPlayer, _ -> DuelBoards.forget(newPlayer) }
-        ServerEntityWorldChangeEvents.AFTER_PLAYER_CHANGE_WORLD.register { player, _, _ -> DuelBoards.forget(player) }
+        ServerEntityLevelChangeEvents.AFTER_PLAYER_CHANGE_LEVEL.register { player, _, _ -> DuelBoards.forget(player) }
     }
 }

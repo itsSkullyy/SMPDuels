@@ -5,16 +5,16 @@ import eu.pb4.sgui.api.gui.SimpleGui
 import io.github.skullyy.smpduels.data.DuelSavedState
 import io.github.skullyy.smpduels.kit.KitManager
 import java.util.UUID
-import net.minecraft.entity.ItemEntity
-import net.minecraft.item.ItemStack
-import net.minecraft.item.Items
-import net.minecraft.screen.ScreenHandlerType
+import net.minecraft.world.entity.item.ItemEntity
+import net.minecraft.world.item.ItemStack
+import net.minecraft.world.item.Items
+import net.minecraft.world.inventory.MenuType
 import net.minecraft.server.MinecraftServer
-import net.minecraft.server.network.ServerPlayerEntity
-import net.minecraft.server.world.ServerWorld
-import net.minecraft.sound.SoundEvents
-import net.minecraft.text.Text
-import net.minecraft.util.Formatting
+import net.minecraft.server.level.ServerPlayer
+import net.minecraft.server.level.ServerLevel
+import net.minecraft.sounds.SoundEvents
+import net.minecraft.network.chat.Component
+import net.minecraft.ChatFormatting
 
 /**
  * Moving items between players for loot and wagers, and the spoils stash.
@@ -35,27 +35,27 @@ object DuelStakes {
     fun deliver(server: MinecraftServer, uuid: UUID, items: List<ItemStack>, what: String): Int {
         val real = items.filterNot { it.isEmpty || KitManager.isKitItem(it) }
         if (real.isEmpty()) return 0
-        val player = server.playerManager.getPlayer(uuid)
+        val player = server.playerList.getPlayer(uuid)
         val leftover = ArrayList<ItemStack>()
-        if (player != null && !player.isDisconnected) {
+        if (player != null && !player.hasDisconnected()) {
             for (stack in real) {
                 val copy = stack.copy()
-                player.inventory.insertStack(copy)
+                player.inventory.add(copy)
                 if (!copy.isEmpty) leftover += copy
             }
-            player.currentScreenHandler.sendContentUpdates()
+            player.containerMenu.broadcastChanges()
         } else {
             leftover += real
         }
         if (leftover.isNotEmpty()) state(server).addSpoils(uuid, leftover)
 
         player?.let {
-            val stored = Text.literal(" (${leftover.size} stack${if (leftover.size == 1) "" else "s"} sent to ").formatted(Formatting.GRAY)
-                .append(DuelText.button("/duel spoils", Formatting.AQUA, "/duel spoils", "Open your spoils stash"))
-                .append(Text.literal(")").formatted(Formatting.GRAY))
-            val msg = DuelText.prefixed(Text.literal("+${real.size} stack${if (real.size == 1) "" else "s"} $what").formatted(Formatting.GREEN))
+            val stored = Component.literal(" (${leftover.size} stack${if (leftover.size == 1) "" else "s"} sent to ").withStyle(ChatFormatting.GRAY)
+                .append(DuelText.button("/duel spoils", ChatFormatting.AQUA, "/duel spoils", "Open your spoils stash"))
+                .append(Component.literal(")").withStyle(ChatFormatting.GRAY))
+            val msg = DuelText.prefixed(Component.literal("+${real.size} stack${if (real.size == 1) "" else "s"} $what").withStyle(ChatFormatting.GREEN))
             if (leftover.isNotEmpty()) msg.append(stored)
-            it.sendMessage(msg)
+            it.sendSystemMessage(msg)
         }
         return leftover.size
     }
@@ -66,40 +66,40 @@ object DuelStakes {
      * Takes everything the loser is carrying: main inventory, armor, offhand, any stack on their cursor, their 2x2
      * crafting grid, and items they threw on the ground nearby during the fight.
      */
-    fun collectLoot(loser: ServerPlayerEntity): List<ItemStack> {
+    fun collectLoot(loser: ServerPlayer): List<ItemStack> {
         val out = ArrayList<ItemStack>()
 
-        for (handler in linkedSetOf(loser.currentScreenHandler, loser.playerScreenHandler)) {
-            val cursor = handler.cursorStack
+        for (handler in linkedSetOf(loser.containerMenu, loser.inventoryMenu)) {
+            val cursor = handler.carried
             if (!cursor.isEmpty) {
                 out += cursor.copy()
-                handler.cursorStack = ItemStack.EMPTY
+                handler.setCarried(ItemStack.EMPTY)
             }
         }
 
-        val grid = loser.playerScreenHandler.craftingInput
-        for (i in 0 until grid.size()) {
-            val stack = grid.removeStack(i)
+        val grid = loser.inventoryMenu.craftSlots
+        for (i in 0 until grid.getContainerSize()) {
+            val stack = grid.removeItemNoUpdate(i)
             if (!stack.isEmpty) out += stack
         }
 
         val inv = loser.inventory
-        for (i in 0 until inv.size()) {
-            val stack = inv.removeStack(i)
+        for (i in 0 until inv.getContainerSize()) {
+            val stack = inv.removeItemNoUpdate(i)
             if (!stack.isEmpty) out += stack
         }
 
-        val world = loser.entityWorld as ServerWorld
-        val thrown = world.getEntitiesByClass(ItemEntity::class.java, loser.boundingBox.expand(64.0)) {
+        val world = loser.level() as ServerLevel
+        val thrown = world.getEntitiesOfClass(ItemEntity::class.java, loser.boundingBox.inflate(64.0)) {
             it.isAlive && it.owner?.uuid == loser.uuid
         }
         for (item in thrown) {
-            out += item.stack.copy()
+            out += item.item.copy()
             item.discard()
         }
 
-        loser.currentScreenHandler.sendContentUpdates()
-        loser.playerScreenHandler.sendContentUpdates()
+        loser.containerMenu.broadcastChanges()
+        loser.inventoryMenu.broadcastChanges()
         return out
     }
 
@@ -133,23 +133,23 @@ object DuelStakes {
 
     // Spoils stash
 
-    fun notifyOnJoin(player: ServerPlayerEntity) {
-        val st = state(player.entityWorld.server!!)
+    fun notifyOnJoin(player: ServerPlayer) {
+        val st = state(player.level().server!!)
         st.removeKitSpoils(player.uuid)
         val count = st.spoils[player.uuid]?.size ?: 0
         if (count == 0) return
-        player.sendMessage(
+        player.sendSystemMessage(
             DuelText.info("You have $count stack${if (count == 1) "" else "s"} of duel spoils waiting. ")
-                .append(DuelText.button("Open", Formatting.AQUA, "/duel spoils", "Open your spoils stash"))
+                .append(DuelText.button("Open", ChatFormatting.AQUA, "/duel spoils", "Open your spoils stash"))
         )
     }
 
-    fun openSpoils(player: ServerPlayerEntity, page: Int = 0) {
-        val server = player.entityWorld.server ?: return
+    fun openSpoils(player: ServerPlayer, page: Int = 0) {
+        val server = player.level().server ?: return
         // Mid-duel it would work like a portable ender chest (pull in fresh gear / stash loot before losing).
-        if (DuelManager.duelOf(player.uuid) != null) return player.sendMessage(DuelText.error("You can't open your spoils during a duel."))
+        if (DuelManager.duelOf(player.uuid) != null) return player.sendSystemMessage(DuelText.error("You can't open your spoils during a duel."))
         state(server).removeKitSpoils(player.uuid)
-        val gui = SimpleGui(ScreenHandlerType.GENERIC_9X6, player, false)
+        val gui = SimpleGui(MenuType.GENERIC_9x6, player, false)
         var currentPage = page
 
         lateinit var render: () -> Unit
@@ -158,7 +158,7 @@ object DuelStakes {
             val items = st.spoils[player.uuid] ?: emptyList<ItemStack>()
             val pages = ((items.size + 44) / 45).coerceAtLeast(1)
             currentPage = currentPage.coerceIn(0, pages - 1)
-            gui.title = Text.literal("Duel spoils" + if (pages > 1) " (${currentPage + 1}/$pages)" else "")
+            gui.title = Component.literal("Duel spoils" + if (pages > 1) " (${currentPage + 1}/$pages)" else "")
 
             for (i in 0 until 54) gui.clearSlot(i)
             val start = currentPage * 45
@@ -167,26 +167,26 @@ object DuelStakes {
                 if (index >= items.size) break
                 val stack = items[index]
                 gui.setSlot(slot, GuiElementBuilder.from(stack.copy())
-                    .addLoreLine(Text.empty())
-                    .addLoreLine(Text.literal("Click to take").formatted(Formatting.YELLOW))
-                    .setCallback { _, _, _ ->
+                    .addLoreLine(Component.empty())
+                    .addLoreLine(Component.literal("Click to take").withStyle(ChatFormatting.YELLOW))
+                    .setCallback { _, _, _, _ ->
                         withdraw(player, index)
                         render()
                     })
             }
-            for (i in 45 until 54) gui.setSlot(i, GuiElementBuilder(Items.BLACK_STAINED_GLASS_PANE).hideTooltip())
-            if (currentPage > 0) gui.setSlot(45, GuiElementBuilder(Items.ARROW).setName(Text.literal("Previous page"))
-                .setCallback { _, _, _ -> currentPage--; render() })
-            if (currentPage < pages - 1) gui.setSlot(53, GuiElementBuilder(Items.ARROW).setName(Text.literal("Next page"))
-                .setCallback { _, _, _ -> currentPage++; render() })
+            for (i in 45 until 54) gui.setSlot(i, GuiElementBuilder(Items.STAINED_GLASS_PANE.black()).hideTooltip())
+            if (currentPage > 0) gui.setSlot(45, GuiElementBuilder(Items.ARROW).setName(Component.literal("Previous page"))
+                .setCallback { _, _, _, _ -> currentPage--; render() })
+            if (currentPage < pages - 1) gui.setSlot(53, GuiElementBuilder(Items.ARROW).setName(Component.literal("Next page"))
+                .setCallback { _, _, _, _ -> currentPage++; render() })
             gui.setSlot(48, GuiElementBuilder(Items.BOOK)
-                .setName(Text.literal("Duel spoils").formatted(Formatting.GOLD, Formatting.BOLD))
-                .addLoreLine(Text.literal("Loot and wagers that didn't fit in").formatted(Formatting.GRAY))
-                .addLoreLine(Text.literal("your inventory end up here.").formatted(Formatting.GRAY))
-                .addLoreLine(Text.literal("You can only take items out.").formatted(Formatting.DARK_GRAY)))
+                .setName(Component.literal("Duel spoils").withStyle(ChatFormatting.GOLD, ChatFormatting.BOLD))
+                .addLoreLine(Component.literal("Loot and wagers that didn't fit in").withStyle(ChatFormatting.GRAY))
+                .addLoreLine(Component.literal("your inventory end up here.").withStyle(ChatFormatting.GRAY))
+                .addLoreLine(Component.literal("You can only take items out.").withStyle(ChatFormatting.DARK_GRAY)))
             gui.setSlot(50, GuiElementBuilder(Items.HOPPER)
-                .setName(Text.literal("Take everything that fits").formatted(Formatting.GREEN))
-                .setCallback { _, _, _ ->
+                .setName(Component.literal("Take everything that fits").withStyle(ChatFormatting.GREEN))
+                .setCallback { _, _, _, _ ->
                     val list = state(server).spoils[player.uuid] ?: return@setCallback
                     for (i in list.indices.reversed()) withdraw(player, i, quiet = true)
                     render()
@@ -197,25 +197,25 @@ object DuelStakes {
     }
 
     /** Moves as much of stash entry [index] into the player's inventory as fits. */
-    private fun withdraw(player: ServerPlayerEntity, index: Int, quiet: Boolean = false) {
-        val server = player.entityWorld.server ?: return
+    private fun withdraw(player: ServerPlayer, index: Int, quiet: Boolean = false) {
+        val server = player.level().server ?: return
         val st = state(server)
         val list = st.spoils[player.uuid] ?: return
         if (index !in list.indices) return
         val stack = list[index]
         val copy = stack.copy()
-        player.inventory.insertStack(copy)
+        player.inventory.add(copy)
         val moved = stack.count - copy.count
         if (moved <= 0) {
             if (!quiet) {
-                player.sendMessage(DuelText.error("Your inventory is full."), true)
-                DuelText.sound(player, SoundEvents.BLOCK_NOTE_BLOCK_BASS, 0.6f)
+                player.sendSystemMessage(DuelText.error("Your inventory is full."), true)
+                DuelText.sound(player, SoundEvents.NOTE_BLOCK_BASS, 0.6f)
             }
             return
         }
         stack.count = copy.count
         st.spoilsChanged(player.uuid)
-        player.currentScreenHandler.sendContentUpdates()
-        if (!quiet) DuelText.sound(player, SoundEvents.ENTITY_ITEM_PICKUP, 1.2f, 0.5f)
+        player.containerMenu.broadcastChanges()
+        if (!quiet) DuelText.sound(player, SoundEvents.ITEM_PICKUP, 1.2f, 0.5f)
     }
 }

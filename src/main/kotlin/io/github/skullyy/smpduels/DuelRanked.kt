@@ -14,8 +14,8 @@ import kotlin.math.min
 import kotlin.math.roundToInt
 import kotlin.math.sqrt
 import net.minecraft.server.MinecraftServer
-import net.minecraft.text.Text
-import net.minecraft.util.Formatting
+import net.minecraft.network.chat.Component
+import net.minecraft.ChatFormatting
 
 /** Separate ratings per kind of duel. Every rated 1v1 also counts on OVERALL. */
 enum class Ladder(val id: String, val label: String) {
@@ -31,11 +31,11 @@ enum class Ladder(val id: String, val label: String) {
 }
 
 /** Visible tiers, lowest first. */
-enum class Tier(val color: Formatting) {
-    F(Formatting.DARK_GRAY), E(Formatting.GRAY), D(Formatting.WHITE), C(Formatting.GREEN),
-    B(Formatting.AQUA), A(Formatting.LIGHT_PURPLE), S(Formatting.GOLD);
+enum class Tier(val color: ChatFormatting) {
+    F(ChatFormatting.DARK_GRAY), E(ChatFormatting.GRAY), D(ChatFormatting.WHITE), C(ChatFormatting.GREEN),
+    B(ChatFormatting.AQUA), A(ChatFormatting.LIGHT_PURPLE), S(ChatFormatting.GOLD);
 
-    fun text(): Text = Text.literal("Tier $name").formatted(color, Formatting.BOLD)
+    fun text(): Component = Component.literal("Tier $name").withStyle(color, ChatFormatting.BOLD)
 
     companion object {
         fun byName(name: String?): Tier? = entries.firstOrNull { it.name == name }
@@ -290,7 +290,7 @@ object DuelRanked {
         val keep = config.ratedPairCooldownHours.coerceAtLeast(0) * 3_600_000L
         st.ratedPairs.values.removeIf { now - it > keep }
         st.ratedPairs[pairKey(a, b)] = now
-        st.markDirty()
+        st.setDirty()
     }
 
     fun formatWait(ms: Long): String {
@@ -318,7 +318,7 @@ object DuelRanked {
         val st = DuelSavedState.get(server)
         val now = System.currentTimeMillis()
         if (st.season == 0 || st.seasonStart == 0L) {
-            st.season = 1; st.seasonStart = now; st.markDirty()
+            st.season = 1; st.seasonStart = now; st.setDirty()
             return
         }
         if (now - st.seasonStart < days * DAY_MS) return
@@ -331,10 +331,10 @@ object DuelRanked {
         }
         st.season++
         st.seasonStart = now
-        st.markDirty()
+        st.setDirty()
         DuelBoards.markDirty()
-        server.playerManager.broadcast(DuelText.prefixed(
-            Text.literal("Duel season ${st.season} has started! Tiers have been soft-reset; last season's tiers are kept as badges.").formatted(Formatting.GOLD)), false)
+        server.playerList.broadcastSystemMessage(DuelText.prefixed(
+            Component.literal("Duel season ${st.season} has started! Tiers have been soft-reset; last season's tiers are kept as badges.").withStyle(ChatFormatting.GOLD)), false)
     }
 
     /** Admin view of the raw numbers. */

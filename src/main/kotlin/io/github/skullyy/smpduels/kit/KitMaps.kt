@@ -13,27 +13,27 @@ import java.nio.file.Files
 import java.nio.file.StandardCopyOption
 import java.util.UUID
 import java.util.concurrent.CompletableFuture
-import net.minecraft.block.Blocks
-import net.minecraft.entity.Entity
-import net.minecraft.entity.mob.Monster
-import net.minecraft.entity.player.PlayerEntity
-import net.minecraft.network.packet.s2c.play.WorldBorderInitializeS2CPacket
-import net.minecraft.registry.RegistryKey
-import net.minecraft.registry.RegistryKeys
+import net.minecraft.world.level.block.Blocks
+import net.minecraft.world.entity.Entity
+import net.minecraft.world.entity.monster.Enemy
+import net.minecraft.world.entity.player.Player
+import net.minecraft.network.protocol.game.ClientboundInitializeBorderPacket
+import net.minecraft.resources.ResourceKey
+import net.minecraft.core.registries.Registries
 import net.minecraft.server.MinecraftServer
-import net.minecraft.server.network.ServerPlayerEntity
-import net.minecraft.server.world.ChunkTicketType
-import net.minecraft.server.world.ServerWorld
-import net.minecraft.text.Text
-import net.minecraft.util.Formatting
-import net.minecraft.util.Identifier
-import net.minecraft.util.WorldSavePath
-import net.minecraft.util.math.BlockPos
-import net.minecraft.util.math.Box
-import net.minecraft.util.math.ChunkPos
-import net.minecraft.util.math.Vec3d
-import net.minecraft.world.World
-import net.minecraft.world.border.WorldBorder
+import net.minecraft.server.level.ServerPlayer
+import net.minecraft.server.level.TicketType
+import net.minecraft.server.level.ServerLevel
+import net.minecraft.network.chat.Component
+import net.minecraft.ChatFormatting
+import net.minecraft.resources.Identifier
+import net.minecraft.world.level.storage.LevelResource
+import net.minecraft.core.BlockPos
+import net.minecraft.world.phys.AABB
+import net.minecraft.world.level.ChunkPos
+import net.minecraft.world.phys.Vec3
+import net.minecraft.world.level.Level
+import net.minecraft.world.level.border.WorldBorder
 
 /**
  * Kit maps. Admins build small maps (about 60×60) anywhere and save them as templates. Kit matches are fought on
@@ -46,14 +46,14 @@ import net.minecraft.world.border.WorldBorder
  * [DuelConfig.kitVoidFallBlocks] below the map counts as dying, and hostile mobs are cleared.
  */
 object KitMaps {
-    val DIM: RegistryKey<World> = RegistryKey.of(RegistryKeys.WORLD, Identifier.of(Duels.MOD_ID, "duel_maps"))
+    val DIM: ResourceKey<Level> = ResourceKey.create(Registries.DIMENSION, Identifier.fromNamespaceAndPath(Duels.MOD_ID, "duel_maps"))
     private const val MAX_SIZE = 128
     private const val PAD = 8
     private const val BASE_Y = 64
 
     private lateinit var server: MinecraftServer
     private val config get() = Duels.config
-    private val now get() = server.ticks
+    private val now get() = server.tickCount
     private val GSON = GsonBuilder().setPrettyPrinting().create()
 
     /** A saved template. Spawn offsets are relative to the template's lowest corner. */
@@ -70,7 +70,7 @@ object KitMaps {
     /** One copy of a map. */
     class Slot internal constructor(val map: MapMeta, val index: Int) {
         val origin: BlockPos get() = BlockPos(map.index * 1024 + 64, BASE_Y, index * 256 + 64)
-        val box: Box get() = Box(origin.x.toDouble(), origin.y.toDouble(), origin.z.toDouble(),
+        val box: AABB get() = AABB(origin.x.toDouble(), origin.y.toDouble(), origin.z.toDouble(),
             (origin.x + map.sizeX).toDouble(), (origin.y + map.sizeY).toDouble(), (origin.z + map.sizeZ).toDouble())
         val centerX get() = origin.x + map.sizeX / 2.0
         val centerZ get() = origin.z + map.sizeZ / 2.0
@@ -78,17 +78,17 @@ object KitMaps {
         internal var job: Job? = null
         internal var future: CompletableFuture<*>? = null
         internal var ticketTick = 0
-        internal val lastInside = HashMap<UUID, Vec3d>()
+        internal val lastInside = HashMap<UUID, Vec3>()
         /** Ready once the map copy is in place (Ready Up waits on this). */
         val ready get() = busy && future == null && job == null
 
         fun spawn(n: Int): Spot =
-            if (n == 1) Spot(DIM, Vec3d(origin.x + map.s1x, origin.y + map.s1y, origin.z + map.s1z), map.s1yaw, 0f)
-            else Spot(DIM, Vec3d(origin.x + map.s2x, origin.y + map.s2y, origin.z + map.s2z), map.s2yaw, 0f)
+            if (n == 1) Spot(DIM, Vec3(origin.x + map.s1x, origin.y + map.s1y, origin.z + map.s1z), map.s1yaw, 0f)
+            else Spot(DIM, Vec3(origin.x + map.s2x, origin.y + map.s2y, origin.z + map.s2z), map.s2yaw, 0f)
     }
 
     /** Puts a slot back to exactly the template: diff restore of the map, then clears anything that ended up around it. */
-    internal class Job(val restore: RegionSnapshot.Restore, val pad: BlockPos, val padMax: BlockPos, val skip: Box) {
+    internal class Job(val restore: RegionSnapshot.Restore, val pad: BlockPos, val padMax: BlockPos, val skip: AABB) {
         var cursor = 0L
         val total get() = (padMax.x - pad.x + 1).toLong() * (padMax.y - pad.y + 1) * (padMax.z - pad.z + 1)
     }
@@ -97,11 +97,11 @@ object KitMaps {
     private val templates = HashMap<String, RegionSnapshot>()
     private val slots = HashMap<String, MutableList<Slot>>()
     private val active = HashMap<Duel, Slot>()
-    private class Selection { var world: RegistryKey<World>? = null; var pos1: BlockPos? = null; var pos2: BlockPos? = null; var spawn1: Spot? = null; var spawn2: Spot? = null }
+    private class Selection { var world: ResourceKey<Level>? = null; var pos1: BlockPos? = null; var pos2: BlockPos? = null; var spawn1: Spot? = null; var spawn2: Spot? = null }
     private val selections = HashMap<UUID, Selection>()
 
-    private fun dir() = server.getSavePath(WorldSavePath.ROOT).resolve(Duels.MOD_ID).resolve("maps")
-    fun world(): ServerWorld? = if (this::server.isInitialized) server.getWorld(DIM) else null
+    private fun dir() = server.getWorldPath(LevelResource.ROOT).resolve(Duels.MOD_ID).resolve("maps")
+    fun world(): ServerLevel? = if (this::server.isInitialized) server.getLevel(DIM) else null
 
     fun init(server: MinecraftServer) {
         this.server = server
@@ -159,8 +159,8 @@ object KitMaps {
         val snap = template(slot.map.name) ?: return null
         slot.busy = true
         slot.lastInside.clear()
-        val center = ChunkPos(BlockPos.ofFloored(slot.centerX, 0.0, slot.centerZ))
-        slot.future = level.chunkManager.addChunkLoadingTicket(ChunkTicketType.PORTAL, center, radius(slot))
+        val center = ChunkPos.containing(BlockPos.containing(slot.centerX, 0.0, slot.centerZ))
+        slot.future = level.chunkSource.addTicketAndLoadWithRadius(TicketType.PORTAL, center, radius(slot))
         slot.ticketTick = now
         slot.job = makeJob(level, slot, snap)
         return slot
@@ -168,11 +168,11 @@ object KitMaps {
 
     private fun radius(slot: Slot) = (maxOf(slot.map.sizeX, slot.map.sizeZ) / 2 + PAD + 15) / 16 + 1
 
-    private fun makeJob(level: ServerWorld, slot: Slot, snap: RegionSnapshot): Job {
+    private fun makeJob(level: ServerLevel, slot: Slot, snap: RegionSnapshot): Job {
         val placed = snap.relocated(DIM, slot.origin)
         val o = slot.origin
-        return Job(placed.Restore(level), o.add(-PAD, -32, -PAD),
-            o.add(slot.map.sizeX - 1 + PAD, slot.map.sizeY - 1 + 16, slot.map.sizeZ - 1 + PAD), slot.box)
+        return Job(placed.Restore(level), o.offset(-PAD, -32, -PAD),
+            o.offset(slot.map.sizeX - 1 + PAD, slot.map.sizeY - 1 + 16, slot.map.sizeZ - 1 + PAD), slot.box)
     }
 
     /** The lobby was called off before the fight. The copy stays as it is (reset happens before the next use anyway). */
@@ -183,12 +183,12 @@ object KitMaps {
         slot.job = null
     }
 
-    private fun step(level: ServerWorld, slot: Slot): Boolean {
+    private fun step(level: ServerLevel, slot: Slot): Boolean {
         val job = slot.job ?: return true
         val budget = config.rollbackBlocksPerTick.coerceAtLeast(64)
         if (!job.restore.done) { job.restore.step(budget * 16, budget); return false }
         // Clear the space around the map (lava or water that ran off it, blocks built out over the edge).
-        val pos = BlockPos.Mutable()
+        val pos = BlockPos.MutableBlockPos()
         val sx = job.padMax.x - job.pad.x + 1
         val sz = job.padMax.z - job.pad.z + 1
         var checks = 0
@@ -199,7 +199,7 @@ object KitMaps {
             job.cursor++
             checks++
             if (job.skip.contains(pos.x + 0.5, pos.y + 0.5, pos.z + 0.5)) continue
-            if (!level.getBlockState(pos).isAir) { level.setBlockState(pos, Blocks.AIR.defaultState, 2 or 16); sets++ }
+            if (!level.getBlockState(pos).isAir) { level.setBlock(pos, Blocks.AIR.defaultBlockState(), 2 or 16); sets++ }
         }
         return job.cursor >= job.total
     }
@@ -246,27 +246,27 @@ object KitMaps {
     /** Whether the copy for [duel] is fully in place (always true for duels without one). */
     fun roundReady(duel: Duel): Boolean = active[duel]?.let { it.job == null } ?: true
 
-    fun fightArea(duel: Duel): Pair<ServerWorld, Box>? {
+    fun fightArea(duel: Duel): Pair<ServerLevel, AABB>? {
         val slot = active[duel] ?: return null
         return (world() ?: return null) to slot.box
     }
 
-    private fun sendBorder(player: ServerPlayerEntity, slot: Slot) {
+    private fun sendBorder(player: ServerPlayer, slot: Slot) {
         val border = WorldBorder()
         border.setCenter(slot.centerX, slot.centerZ)
         border.setSize(maxOf(slot.map.sizeX, slot.map.sizeZ).toDouble())
         border.setWarningBlocks(0)
         border.setWarningTime(0)
-        player.networkHandler.sendPacket(WorldBorderInitializeS2CPacket(border))
+        player.connection.send(ClientboundInitializeBorderPacket(border))
     }
 
-    private fun clearMobs(level: ServerWorld, slot: Slot) {
-        level.getOtherEntities(null, slot.box.expand(16.0)) { it is Monster }.forEach { it.discard() }
+    private fun clearMobs(level: ServerLevel, slot: Slot) {
+        level.getEntities(null, slot.box.inflate(16.0)) { it is Enemy }.forEach { it.discard() }
     }
 
     /** Everything that isn't a player goes: drops, arrows, crystals, mobs (kit items must never be kept). */
-    private fun clearEntities(level: ServerWorld, slot: Slot) {
-        level.getOtherEntities(null, slot.box.expand(PAD.toDouble(), 32.0, PAD.toDouble())) { it !is PlayerEntity }.forEach(Entity::discard)
+    private fun clearEntities(level: ServerLevel, slot: Slot) {
+        level.getEntities(null, slot.box.inflate(PAD.toDouble(), 32.0, PAD.toDouble())) { it !is Player }.forEach(Entity::discard)
     }
 
     fun tick() {
@@ -275,7 +275,7 @@ object KitMaps {
         for (list in slots.values) for (slot in list) {
             if (!slot.busy && slot.job == null) continue
             if (now - slot.ticketTick >= 100) {
-                level.chunkManager.addTicket(ChunkTicketType.PORTAL, ChunkPos(BlockPos.ofFloored(slot.centerX, 0.0, slot.centerZ)), radius(slot))
+                level.chunkSource.addTicketWithRadius(TicketType.PORTAL, ChunkPos.containing(BlockPos.containing(slot.centerX, 0.0, slot.centerZ)), radius(slot))
                 slot.ticketTick = now
             }
             val f = slot.future
@@ -291,9 +291,9 @@ object KitMaps {
             for (part in duel.participants) {
                 val p = DuelManager.player(part.uuid) ?: continue
                 if (part.eliminated) continue
-                val pos = p.entityPos
+                val pos = p.position()
                 val box = slot.box
-                val inside = p.entityWorld === level && pos.x >= box.minX && pos.x <= box.maxX && pos.z >= box.minZ && pos.z <= box.maxZ
+                val inside = p.level() === level && pos.x >= box.minX && pos.x <= box.maxX && pos.z >= box.minZ && pos.z <= box.maxZ
                 if (inside && pos.y < box.minY - config.kitVoidFallBlocks) {
                     // Fell off the map.
                     DuelManager.voidOut(p)
@@ -301,9 +301,9 @@ object KitMaps {
                 }
                 if (inside) { slot.lastInside[part.uuid] = pos; continue }
                 val back = slot.lastInside[part.uuid] ?: part.spawn.pos
-                p.teleport(level, back.x, back.y, back.z, emptySet(), p.yaw, p.pitch, false)
-                p.velocity = Vec3d.ZERO
-                p.onLanding()
+                p.teleportTo(level, back.x, back.y, back.z, emptySet(), p.yRot, p.xRot, false)
+                p.deltaMovement = Vec3.ZERO
+                p.resetFallDistance()
                 sendBorder(p, slot)
             }
             if (now % 20 == 0) clearMobs(level, slot)
@@ -321,38 +321,38 @@ object KitMaps {
      * Breaking in a kit match: the same rules as building, and only blocks placed during the match. The map itself
      * (anything still the same block as in the template) can't be broken.
      */
-    fun breakError(player: ServerPlayerEntity, world: World, pos: BlockPos): String? {
+    fun breakError(player: ServerPlayer, world: Level, pos: BlockPos): String? {
         editError(player, world, pos)?.let { return it }
         val duel = DuelManager.duelOf(player.uuid) ?: return null
         if (duel.settings.kit == null) return null
         val slot = active[duel] ?: return null
         val snap = template(slot.map.name) ?: return null
         val o = slot.origin
-        val original = snap.stateAt(snap.min.add(pos.x - o.x, pos.y - o.y, pos.z - o.z)) ?: return null
+        val original = snap.stateAt(snap.min.offset(pos.x - o.x, pos.y - o.y, pos.z - o.z)) ?: return null
         return if (!original.isAir && world.getBlockState(pos).block == original.block) "You can only break blocks placed during the match." else null
     }
 
     /** Kit duelists can only build in kits that allow it, and only on the map. */
-    fun editError(player: ServerPlayerEntity, world: World, pos: BlockPos): String? {
+    fun editError(player: ServerPlayer, world: Level, pos: BlockPos): String? {
         val duel = DuelManager.duelOf(player.uuid) ?: return null
         val kit = duel.settings.kit ?: return null
         val s = KitManager.settings(kit)
         if (s?.allowBuilding != true) return "Building is off in ${KitManager.name(kit)} duels."
         val slot = active[duel] ?: return null
-        return if (world.registryKey == DIM && slot.box.expand(0.0, 16.0, 0.0).contains(pos.x + 0.5, pos.y + 0.5,
+        return if (world.dimension() == DIM && slot.box.inflate(0.0, 16.0, 0.0).contains(pos.x + 0.5, pos.y + 0.5,
             pos.z + 0.5)) null else "You can't build off the map."
     }
 
     // Admin
 
-    private fun sel(admin: ServerPlayerEntity) = selections.getOrPut(admin.uuid) { Selection() }
+    private fun sel(admin: ServerPlayer) = selections.getOrPut(admin.uuid) { Selection() }
 
-    fun adminCorner(admin: ServerPlayerEntity, n: Int, pos: BlockPos) {
+    fun adminCorner(admin: ServerPlayer, n: Int, pos: BlockPos) {
         val s = sel(admin)
-        if (s.world != null && s.world != admin.entityWorld.registryKey) { s.pos1 = null; s.pos2 = null; s.spawn1 = null; s.spawn2 = null }
-        s.world = admin.entityWorld.registryKey
+        if (s.world != null && s.world != admin.level().dimension()) { s.pos1 = null; s.pos2 = null; s.spawn1 = null; s.spawn2 = null }
+        s.world = admin.level().dimension()
         if (n == 1) s.pos1 = pos else s.pos2 = pos
-        admin.sendMessage(DuelText.info("Kit map corner $n set to ${pos.x}, ${pos.y}, ${pos.z}." + sizeText(s)))
+        admin.sendSystemMessage(DuelText.info("Kit map corner $n set to ${pos.x}, ${pos.y}, ${pos.z}." + sizeText(s)))
     }
 
     private fun sizeText(s: Selection): String {
@@ -361,35 +361,35 @@ object KitMaps {
         return " Size ${kotlin.math.abs(a.x - b.x) + 1}×${kotlin.math.abs(a.y - b.y) + 1}×${kotlin.math.abs(a.z - b.z) + 1}."
     }
 
-    fun adminSpawn(admin: ServerPlayerEntity, n: Int) {
+    fun adminSpawn(admin: ServerPlayer, n: Int) {
         val s = sel(admin)
-        s.world = admin.entityWorld.registryKey
+        s.world = admin.level().dimension()
         val spot = Spot.of(admin)
         if (n == 1) s.spawn1 = spot else s.spawn2 = spot
-        admin.sendMessage(DuelText.info("Kit map spawn $n set where you stand, facing your way."))
+        admin.sendSystemMessage(DuelText.info("Kit map spawn $n set where you stand, facing your way."))
     }
 
-    fun adminSave(admin: ServerPlayerEntity, name: String, kits: List<String>) {
+    fun adminSave(admin: ServerPlayer, name: String, kits: List<String>) {
         val s = sel(admin)
         val a = s.pos1; val b = s.pos2; val s1 = s.spawn1; val s2 = s.spawn2
-        if (a == null || b == null || s1 == null || s2 == null) return admin.sendMessage(DuelText.error("Set pos1, pos2, spawn1 and spawn2 first (/duel admin map ...)."))
-        if (!name.matches(Regex("[a-z0-9_]{1,32}"))) return admin.sendMessage(DuelText.error("Map names: lowercase letters, numbers and _ (up to 32)."))
+        if (a == null || b == null || s1 == null || s2 == null) return admin.sendSystemMessage(DuelText.error("Set pos1, pos2, spawn1 and spawn2 first (/duel admin map ...)."))
+        if (!name.matches(Regex("[a-z0-9_]{1,32}"))) return admin.sendSystemMessage(DuelText.error("Map names: lowercase letters, numbers and _ (up to 32)."))
         val unknown = kits.filter { it !in config.kits.keys }
-        if (unknown.isNotEmpty()) return admin.sendMessage(DuelText.error("Unknown kits: ${unknown.joinToString()}. Kits: ${config.kits.keys.joinToString()}"))
-        val level = server.getWorld(s.world ?: return) ?: return
+        if (unknown.isNotEmpty()) return admin.sendSystemMessage(DuelText.error("Unknown kits: ${unknown.joinToString()}. Kits: ${config.kits.keys.joinToString()}"))
+        val level = server.getLevel(s.world ?: return) ?: return
         val min = BlockPos(minOf(a.x, b.x), minOf(a.y, b.y), minOf(a.z, b.z))
         val max = BlockPos(maxOf(a.x, b.x), maxOf(a.y, b.y), maxOf(a.z, b.z))
-        val size = max.subtract(min).add(1, 1, 1)
-        if (size.x > MAX_SIZE || size.y > MAX_SIZE || size.z > MAX_SIZE) return admin.sendMessage(DuelText.error("Too big: kit maps can be at most $MAX_SIZE blocks each way (about 60×60 is ideal)."))
-        fun inside(p: Vec3d) = p.x >= min.x && p.x < max.x + 1 && p.y >= min.y && p.y < max.y + 1 && p.z >= min.z && p.z < max.z + 1
-        if (!inside(s1.pos) || !inside(s2.pos)) return admin.sendMessage(DuelText.error("Both spawns must be inside the corners."))
-        if (maps[name]?.let { m -> slots[m.name]?.any { it.busy } } == true) return admin.sendMessage(DuelText.error("That map is in use right now; try again when its matches end."))
+        val size = max.subtract(min).offset(1, 1, 1)
+        if (size.x > MAX_SIZE || size.y > MAX_SIZE || size.z > MAX_SIZE) return admin.sendSystemMessage(DuelText.error("Too big: kit maps can be at most $MAX_SIZE blocks each way (about 60×60 is ideal)."))
+        fun inside(p: Vec3) = p.x >= min.x && p.x < max.x + 1 && p.y >= min.y && p.y < max.y + 1 && p.z >= min.z && p.z < max.z + 1
+        if (!inside(s1.pos) || !inside(s2.pos)) return admin.sendSystemMessage(DuelText.error("Both spawns must be inside the corners."))
+        if (maps[name]?.let { m -> slots[m.name]?.any { it.busy } } == true) return admin.sendSystemMessage(DuelText.error("That map is in use right now; try again when its matches end."))
         val snap = RegionSnapshot.capture(level, min, max)
         try {
             snap.save(dir().resolve("$name.nbt"))
         } catch (e: Exception) {
             Duels.LOGGER.error("Could not save kit map {}", name, e)
-            return admin.sendMessage(DuelText.error("Couldn't save the map (see the server log)."))
+            return admin.sendSystemMessage(DuelText.error("Couldn't save the map (see the server log)."))
         }
         val index = maps[name]?.index ?: ((maps.values.maxOfOrNull { it.index } ?: -1) + 1)
         maps[name] = MapMeta(name, index, kits.toMutableList(), size.x, size.y, size.z,
@@ -397,51 +397,51 @@ object KitMaps {
         templates[name] = snap
         slots.remove(name) // copies are rebuilt from the new template on next use
         saveMeta()
-        admin.sendMessage(DuelText.info("Saved kit map '$name' (${size.x}×${size.y}×${size.z}) for " +
+        admin.sendSystemMessage(DuelText.info("Saved kit map '$name' (${size.x}×${size.y}×${size.z}) for " +
             (if (kits.isEmpty()) "every kit" else kits.joinToString { KitManager.name(it) }) + "."))
     }
 
-    fun adminKits(admin: ServerPlayerEntity, name: String, kits: List<String>) {
-        val m = maps[name] ?: return admin.sendMessage(DuelText.error("No kit map '$name'."))
+    fun adminKits(admin: ServerPlayer, name: String, kits: List<String>) {
+        val m = maps[name] ?: return admin.sendSystemMessage(DuelText.error("No kit map '$name'."))
         val list = if (kits.size == 1 && kits[0] == "all") emptyList() else kits
         val unknown = list.filter { it !in config.kits.keys }
-        if (unknown.isNotEmpty()) return admin.sendMessage(DuelText.error("Unknown kits: ${unknown.joinToString()}."))
+        if (unknown.isNotEmpty()) return admin.sendSystemMessage(DuelText.error("Unknown kits: ${unknown.joinToString()}."))
         m.kits = list.toMutableList()
         saveMeta()
-        admin.sendMessage(DuelText.info("'$name' is now used for ${if (list.isEmpty()) "every kit" else list.joinToString { KitManager.name(it) }}."))
+        admin.sendSystemMessage(DuelText.info("'$name' is now used for ${if (list.isEmpty()) "every kit" else list.joinToString { KitManager.name(it) }}."))
     }
 
-    fun adminRemove(admin: ServerPlayerEntity, name: String) {
-        val m = maps[name] ?: return admin.sendMessage(DuelText.error("No kit map '$name'."))
-        if (slots[m.name]?.any { it.busy } == true) return admin.sendMessage(DuelText.error("That map is in use right now."))
+    fun adminRemove(admin: ServerPlayer, name: String) {
+        val m = maps[name] ?: return admin.sendSystemMessage(DuelText.error("No kit map '$name'."))
+        if (slots[m.name]?.any { it.busy } == true) return admin.sendSystemMessage(DuelText.error("That map is in use right now."))
         maps.remove(name); templates.remove(name); slots.remove(name)
         Files.deleteIfExists(dir().resolve("$name.nbt"))
         saveMeta()
-        admin.sendMessage(DuelText.info("Removed kit map '$name'. (Its old copies stay in the void dimension, unused.)"))
+        admin.sendSystemMessage(DuelText.info("Removed kit map '$name'. (Its old copies stay in the void dimension, unused.)"))
     }
 
-    fun adminList(admin: ServerPlayerEntity) {
-        if (maps.isEmpty()) return admin.sendMessage(DuelText.info("No kit maps yet. Build one, then /duel admin map pos1, pos2, spawn1, spawn2, save <name> [kits]."))
-        admin.sendMessage(DuelText.prefixed(Text.literal("Kit maps").formatted(Formatting.GOLD, Formatting.BOLD)))
+    fun adminList(admin: ServerPlayer) {
+        if (maps.isEmpty()) return admin.sendSystemMessage(DuelText.info("No kit maps yet. Build one, then /duel admin map pos1, pos2, spawn1, spawn2, save <name> [kits]."))
+        admin.sendSystemMessage(DuelText.prefixed(Component.literal("Kit maps").withStyle(ChatFormatting.GOLD, ChatFormatting.BOLD)))
         for (m in maps.values) {
             val busy = slots[m.name]?.count { it.busy } ?: 0
-            admin.sendMessage(Text.literal("   ${m.name} · ${m.sizeX}×${m.sizeY}×${m.sizeZ} · " +
-                (if (m.kits.isEmpty()) "every kit" else m.kits.joinToString { KitManager.name(it) }) + " · $busy/${config.kitMapSlots} in use  ").formatted(Formatting.GRAY)
-                .append(DuelText.button("View", Formatting.AQUA, "/duel admin map view ${m.name}", "Teleport to a copy of it")))
+            admin.sendSystemMessage(Component.literal("   ${m.name} · ${m.sizeX}×${m.sizeY}×${m.sizeZ} · " +
+                (if (m.kits.isEmpty()) "every kit" else m.kits.joinToString { KitManager.name(it) }) + " · $busy/${config.kitMapSlots} in use  ").withStyle(ChatFormatting.GRAY)
+                .append(DuelText.button("View", ChatFormatting.AQUA, "/duel admin map view ${m.name}", "Teleport to a copy of it")))
         }
-        if (world() == null) admin.sendMessage(Text.literal("   ⚠ The smpduels:duel_maps dimension isn't loaded.").formatted(Formatting.RED))
+        if (world() == null) admin.sendSystemMessage(Component.literal("   ⚠ The smpduels:duel_maps dimension isn't loaded.").withStyle(ChatFormatting.RED))
     }
 
     /** `/duel admin map view <name>`: pastes slot 0 if needed and teleports the admin (creative/spectator) above it. */
-    fun adminView(admin: ServerPlayerEntity, name: String) {
-        val m = maps[name] ?: return admin.sendMessage(DuelText.error("No kit map '$name'."))
-        val level = world() ?: return admin.sendMessage(DuelText.error("The kit map dimension isn't loaded."))
-        if (!admin.isCreative && !admin.isSpectator) return admin.sendMessage(DuelText.error("Switch to creative or spectator mode first."))
+    fun adminView(admin: ServerPlayer, name: String) {
+        val m = maps[name] ?: return admin.sendSystemMessage(DuelText.error("No kit map '$name'."))
+        val level = world() ?: return admin.sendSystemMessage(DuelText.error("The kit map dimension isn't loaded."))
+        if (!admin.isCreative && !admin.isSpectator) return admin.sendSystemMessage(DuelText.error("Switch to creative or spectator mode first."))
         val slot = slotsOf(m)[0]
         if (!slot.busy && slot.job == null) {
             template(m.name)?.let { slot.job = makeJob(level, slot, it) }
         }
-        admin.teleport(level, slot.centerX, slot.origin.y + m.sizeY + 4.0, slot.centerZ, emptySet(), admin.yaw, 60f, false)
-        admin.sendMessage(DuelText.info("Viewing a copy of '$name' (it may take a moment to appear)."))
+        admin.teleportTo(level, slot.centerX, slot.origin.y + m.sizeY + 4.0, slot.centerZ, emptySet(), admin.yRot, 60f, false)
+        admin.sendSystemMessage(DuelText.info("Viewing a copy of '$name' (it may take a moment to appear)."))
     }
 }

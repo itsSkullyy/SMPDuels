@@ -4,10 +4,10 @@ import com.mojang.serialization.Codec
 import com.mojang.serialization.codecs.RecordCodecBuilder
 import io.github.skullyy.smpduels.Duels
 import java.util.UUID
-import net.minecraft.registry.RegistryKey
-import net.minecraft.server.network.ServerPlayerEntity
-import net.minecraft.util.math.Vec3d
-import net.minecraft.world.World
+import net.minecraft.resources.ResourceKey
+import net.minecraft.server.level.ServerPlayer
+import net.minecraft.world.phys.Vec3
+import net.minecraft.world.level.Level
 
 /** KIT: a kit duel, fought on a copy of a kit map in the duel_maps dimension. */
 enum class DuelLocation { ARENA, WILD, KIT }
@@ -110,19 +110,19 @@ data class DuelSettings(
 }
 
 /** A position + facing in a specific dimension. Used for arena spawns and return points. */
-data class Spot(val world: RegistryKey<World>, val pos: Vec3d, val yaw: Float, val pitch: Float) {
+data class Spot(val world: ResourceKey<Level>, val pos: Vec3, val yaw: Float, val pitch: Float) {
     companion object {
         val CODEC: Codec<Spot> = RecordCodecBuilder.create { i ->
             i.group(
-                World.CODEC.fieldOf("dimension").forGetter(Spot::world),
-                Vec3d.CODEC.fieldOf("pos").forGetter(Spot::pos),
+                Level.RESOURCE_KEY_CODEC.fieldOf("dimension").forGetter(Spot::world),
+                Vec3.CODEC.fieldOf("pos").forGetter(Spot::pos),
                 Codec.FLOAT.fieldOf("yaw").forGetter(Spot::yaw),
                 Codec.FLOAT.fieldOf("pitch").forGetter(Spot::pitch),
             ).apply(i, ::Spot)
         }
 
-        fun of(player: ServerPlayerEntity): Spot =
-            Spot(player.entityWorld.registryKey, player.entityPos, player.yaw, player.pitch)
+        fun of(player: ServerPlayer): Spot =
+            Spot(player.level().dimension(), player.position(), player.yRot, player.xRot)
     }
 }
 

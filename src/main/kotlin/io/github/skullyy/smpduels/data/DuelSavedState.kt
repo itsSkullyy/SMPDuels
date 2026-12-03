@@ -9,23 +9,24 @@ import io.github.skullyy.smpduels.model.Spot
 import java.util.Optional
 import java.util.UUID
 import java.util.function.Consumer
-import net.minecraft.datafixer.DataFixTypes
-import net.minecraft.item.ItemStack
-import net.minecraft.registry.RegistryKey
+import net.minecraft.util.datafix.DataFixTypes
+import net.minecraft.world.item.ItemStack
+import net.minecraft.resources.Identifier
+import net.minecraft.resources.ResourceKey
 import net.minecraft.server.MinecraftServer
-import net.minecraft.util.Uuids
-import net.minecraft.util.math.BlockPos
-import net.minecraft.util.math.Vec3d
-import net.minecraft.world.GameMode
-import net.minecraft.world.PersistentState
-import net.minecraft.world.PersistentStateType
-import net.minecraft.world.World
+import net.minecraft.core.UUIDUtil
+import net.minecraft.core.BlockPos
+import net.minecraft.world.phys.Vec3
+import net.minecraft.world.level.GameType
+import net.minecraft.world.level.saveddata.SavedData
+import net.minecraft.world.level.saveddata.SavedDataType
+import net.minecraft.world.level.Level
 
 data class ArenaData(
     var spawn1: Spot? = null,
     var spawn2: Spot? = null,
     /** Fight region corners (inclusive), set with /duel admin arena pos1|pos2. */
-    var world: RegistryKey<World>? = null,
+    var world: ResourceKey<Level>? = null,
     var pos1: BlockPos? = null,
     var pos2: BlockPos? = null,
     /** Set when a duel starts in the arena, cleared once the reset has finished. Survives crashes so the reset still happens. */
@@ -42,7 +43,7 @@ data class ArenaData(
             i.group(
                 Spot.CODEC.optionalFieldOf("spawn1").forGetter { Optional.ofNullable(it.spawn1) },
                 Spot.CODEC.optionalFieldOf("spawn2").forGetter { Optional.ofNullable(it.spawn2) },
-                World.CODEC.optionalFieldOf("world").forGetter { Optional.ofNullable(it.world) },
+                Level.RESOURCE_KEY_CODEC.optionalFieldOf("world").forGetter { Optional.ofNullable(it.world) },
                 BlockPos.CODEC.optionalFieldOf("pos1").forGetter { Optional.ofNullable(it.pos1) },
                 BlockPos.CODEC.optionalFieldOf("pos2").forGetter { Optional.ofNullable(it.pos2) },
                 Codec.BOOL.optionalFieldOf("needsReset", false).forGetter { it.needsReset },
@@ -163,12 +164,12 @@ class PlayerStats(
 }
 
 /** Where a spectator goes back to, and in which game mode. Saved before they're moved, so a crash still sends them home. */
-data class SpectatorReturn(val spot: Spot, val gameMode: GameMode) {
+data class SpectatorReturn(val spot: Spot, val gameMode: GameType) {
     companion object {
         val CODEC: Codec<SpectatorReturn> = RecordCodecBuilder.create { i ->
             i.group(
                 Spot.CODEC.fieldOf("spot").forGetter(SpectatorReturn::spot),
-                GameMode.CODEC.optionalFieldOf("gameMode", GameMode.SURVIVAL).forGetter(SpectatorReturn::gameMode),
+                GameType.CODEC.optionalFieldOf("gameMode", GameType.SURVIVAL).forGetter(SpectatorReturn::gameMode),
             ).apply(i, ::SpectatorReturn)
         }
     }
@@ -179,7 +180,7 @@ data class OwedLoot(val winner: UUID, val winnerName: String, val loserName: Str
     companion object {
         val CODEC: Codec<OwedLoot> = RecordCodecBuilder.create { i ->
             i.group(
-                Uuids.STRING_CODEC.fieldOf("winner").forGetter(OwedLoot::winner),
+                UUIDUtil.STRING_CODEC.fieldOf("winner").forGetter(OwedLoot::winner),
                 Codec.STRING.fieldOf("winnerName").forGetter(OwedLoot::winnerName),
                 Codec.STRING.fieldOf("loserName").forGetter(OwedLoot::loserName),
             ).apply(i, ::OwedLoot)
@@ -194,8 +195,8 @@ data class OwedLoot(val winner: UUID, val winnerName: String, val loserName: Str
  */
 data class BoardData(
     val id: Int,
-    val world: RegistryKey<World>,
-    val pos: Vec3d,
+    val world: ResourceKey<Level>,
+    val pos: Vec3,
     val yaw: Float,
     val kind: String,
     val rows: Int,
@@ -221,8 +222,8 @@ data class BoardData(
         val CODEC: Codec<BoardData> = RecordCodecBuilder.create { i ->
             i.group(
                 Codec.INT.fieldOf("id").forGetter(BoardData::id),
-                World.CODEC.fieldOf("world").forGetter(BoardData::world),
-                Vec3d.CODEC.fieldOf("pos").forGetter(BoardData::pos),
+                Level.RESOURCE_KEY_CODEC.fieldOf("world").forGetter(BoardData::world),
+                Vec3.CODEC.fieldOf("pos").forGetter(BoardData::pos),
                 Codec.FLOAT.fieldOf("yaw").forGetter(BoardData::yaw),
                 Codec.STRING.fieldOf("kind").forGetter(BoardData::kind),
                 Codec.INT.optionalFieldOf("rows", 10).forGetter(BoardData::rows),
@@ -241,7 +242,7 @@ data class BoardData(
 }
 
 /**
- * World-saved duel data. This is what makes duels survive disconnects and crashes:
+ * Level-saved duel data. This is what makes duels survive disconnects and crashes:
  * a player's return point is written here before they are teleported into a duel,
  * and only removed once they have been put back.
  */
@@ -272,56 +273,56 @@ class DuelSavedState(
     val boards: MutableList<BoardData> = ArrayList(),
     /** Team duels: loot taken from eliminated players, held for their killers until the duel ends (crash-safe). */
     val heldLoot: MutableMap<UUID, MutableList<ItemStack>> = HashMap(),
-) : PersistentState() {
+) : SavedData() {
 
     fun holdLoot(killer: UUID, items: List<ItemStack>) {
         val real = items.filterNot { it.isEmpty }.map { it.copy() }
         if (real.isEmpty()) return
         heldLoot.getOrPut(killer) { ArrayList() } += real
-        markDirty()
+        setDirty()
     }
 
-    fun takeHeldLoot(killer: UUID): List<ItemStack> = heldLoot.remove(killer)?.also { markDirty() } ?: emptyList()
+    fun takeHeldLoot(killer: UUID): List<ItemStack> = heldLoot.remove(killer)?.also { setDirty() } ?: emptyList()
 
     fun addHardcoreDeath(loser: UUID, winnerName: String) {
         hardcoreDeaths[loser] = winnerName
-        markDirty()
+        setDirty()
     }
 
-    fun takeHardcoreDeath(loser: UUID): String? = hardcoreDeaths.remove(loser)?.also { markDirty() }
+    fun takeHardcoreDeath(loser: UUID): String? = hardcoreDeaths.remove(loser)?.also { setDirty() }
 
     fun addOwedLoot(loser: UUID, winner: UUID, winnerName: String, loserName: String) {
         owedLoot[loser] = OwedLoot(winner, winnerName, loserName)
-        markDirty()
+        setDirty()
     }
 
-    fun takeOwedLoot(loser: UUID): OwedLoot? = owedLoot.remove(loser)?.also { markDirty() }
+    fun takeOwedLoot(loser: UUID): OwedLoot? = owedLoot.remove(loser)?.also { setDirty() }
 
     fun setQueued(players: Set<UUID>) {
         if (queued == players) return
         queued.clear(); queued.addAll(players)
-        markDirty()
+        setDirty()
     }
 
     fun setSpectator(uuid: UUID, record: SpectatorReturn) {
         spectators[uuid] = record
-        markDirty()
+        setDirty()
     }
 
     fun clearSpectator(uuid: UUID) {
-        if (spectators.remove(uuid) != null) markDirty()
+        if (spectators.remove(uuid) != null) setDirty()
     }
 
     fun setEscrow(uuid: UUID, items: List<ItemStack>) {
         val copy = items.filterNot { it.isEmpty }.map { it.copy() }.toMutableList()
         if (copy.isEmpty()) escrow.remove(uuid) else escrow[uuid] = copy
-        markDirty()
+        setDirty()
     }
 
     /** Removes and returns everything held in escrow for [uuid]. */
     fun takeEscrow(uuid: UUID): List<ItemStack> {
         val items = escrow.remove(uuid) ?: return emptyList()
-        markDirty()
+        setDirty()
         return items
     }
 
@@ -358,26 +359,27 @@ class DuelSavedState(
     fun spoilsChanged(uuid: UUID) {
         spoils[uuid]?.removeIf { it.isEmpty }
         if (spoils[uuid]?.isEmpty() == true) spoils.remove(uuid)
-        markDirty()
+        setDirty()
     }
 
     fun setReturn(uuid: UUID, spot: Spot) {
         pendingReturns[uuid] = spot
-        markDirty()
+        setDirty()
     }
 
     fun clearReturn(uuid: UUID) {
-        if (pendingReturns.remove(uuid) != null) markDirty()
+        if (pendingReturns.remove(uuid) != null) setDirty()
     }
 
     fun toggleRequests(uuid: UUID): Boolean {
         val nowDisabled = if (requestsDisabled.remove(uuid)) false else requestsDisabled.add(uuid)
-        markDirty()
+        setDirty()
         return !nowDisabled
     }
 
     companion object {
-        private const val ID = Duels.MOD_ID
+        /** Saved at <world>/data/smpduels/duels.dat. */
+        val ID: Identifier = Identifier.fromNamespaceAndPath(Duels.MOD_ID, "duels")
 
         /**
          * One bad item (e.g. from a removed mod) must not make the whole state fail to load, which would also lose
@@ -390,7 +392,7 @@ class DuelSavedState(
             ItemStack.EMPTY,
         )
         private val ITEM_MAP: Codec<Map<UUID, List<ItemStack>>> =
-            Codec.unboundedMap(Uuids.STRING_CODEC, LENIENT_STACK.listOf())
+            Codec.unboundedMap(UUIDUtil.STRING_CODEC, LENIENT_STACK.listOf())
 
         private fun toMutable(map: Map<UUID, List<ItemStack>>): MutableMap<UUID, MutableList<ItemStack>> {
             val out = HashMap<UUID, MutableList<ItemStack>>()
@@ -403,21 +405,21 @@ class DuelSavedState(
 
         private val CODEC: Codec<DuelSavedState> = RecordCodecBuilder.create { i ->
             i.group(
-                Codec.unboundedMap(Uuids.STRING_CODEC, Spot.CODEC)
+                Codec.unboundedMap(UUIDUtil.STRING_CODEC, Spot.CODEC)
                     .optionalFieldOf("pendingReturns", emptyMap())
                     .forGetter { it.pendingReturns },
                 ArenaData.CODEC.optionalFieldOf("arena", ArenaData()).forGetter { it.arena },
-                Uuids.STRING_CODEC.listOf().optionalFieldOf("requestsDisabled", emptyList())
+                UUIDUtil.STRING_CODEC.listOf().optionalFieldOf("requestsDisabled", emptyList())
                     .forGetter { it.requestsDisabled.toList() },
                 ITEM_MAP.optionalFieldOf("escrow", emptyMap()).forGetter { forSaving(it.escrow) },
                 ITEM_MAP.optionalFieldOf("spoils", emptyMap()).forGetter { forSaving(it.spoils) },
-                Codec.unboundedMap(Uuids.STRING_CODEC, PlayerStats.CODEC).optionalFieldOf("stats", emptyMap()).forGetter { it.stats },
-                Codec.unboundedMap(Uuids.STRING_CODEC, SpectatorReturn.CODEC).optionalFieldOf("spectators", emptyMap()).forGetter { it.spectators },
-                Codec.unboundedMap(Uuids.STRING_CODEC, OwedLoot.CODEC).optionalFieldOf("owedLoot", emptyMap()).forGetter { it.owedLoot },
-                Uuids.STRING_CODEC.listOf().optionalFieldOf("queued", emptyList()).forGetter { it.queued.toList() },
-                Uuids.STRING_CODEC.listOf().optionalFieldOf("queueNotice", emptyList()).forGetter { it.queueNotice.toList() },
+                Codec.unboundedMap(UUIDUtil.STRING_CODEC, PlayerStats.CODEC).optionalFieldOf("stats", emptyMap()).forGetter { it.stats },
+                Codec.unboundedMap(UUIDUtil.STRING_CODEC, SpectatorReturn.CODEC).optionalFieldOf("spectators", emptyMap()).forGetter { it.spectators },
+                Codec.unboundedMap(UUIDUtil.STRING_CODEC, OwedLoot.CODEC).optionalFieldOf("owedLoot", emptyMap()).forGetter { it.owedLoot },
+                UUIDUtil.STRING_CODEC.listOf().optionalFieldOf("queued", emptyList()).forGetter { it.queued.toList() },
+                UUIDUtil.STRING_CODEC.listOf().optionalFieldOf("queueNotice", emptyList()).forGetter { it.queueNotice.toList() },
                 Codec.unboundedMap(Codec.STRING, Codec.LONG).optionalFieldOf("ratedPairs", emptyMap()).forGetter { it.ratedPairs },
-                Codec.unboundedMap(Uuids.STRING_CODEC, Codec.STRING).optionalFieldOf("hardcoreDeaths", emptyMap()).forGetter { it.hardcoreDeaths },
+                Codec.unboundedMap(UUIDUtil.STRING_CODEC, Codec.STRING).optionalFieldOf("hardcoreDeaths", emptyMap()).forGetter { it.hardcoreDeaths },
                 Codec.INT.optionalFieldOf("season", 0).forGetter { it.season },
                 Codec.LONG.optionalFieldOf("seasonStart", 0L).forGetter { it.seasonStart },
                 BoardData.CODEC.listOf().optionalFieldOf("boards", emptyList()).forGetter { it.boards },
@@ -429,9 +431,9 @@ class DuelSavedState(
             }
         }
 
-        private val TYPE = PersistentStateType(ID, { DuelSavedState() }, CODEC, DataFixTypes.LEVEL)
+        private val TYPE = SavedDataType(ID, { DuelSavedState() }, CODEC, DataFixTypes.LEVEL)
 
         fun get(server: MinecraftServer): DuelSavedState =
-            server.overworld.persistentStateManager.getOrCreate(TYPE)
+            server.dataStorage.computeIfAbsent(TYPE)
     }
 }

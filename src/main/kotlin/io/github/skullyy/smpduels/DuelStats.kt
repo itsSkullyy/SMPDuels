@@ -7,15 +7,15 @@ import io.github.skullyy.smpduels.model.EndReason
 import io.github.skullyy.smpduels.model.WinCondition
 import java.util.UUID
 import kotlin.math.roundToInt
-import net.minecraft.item.Item
-import net.minecraft.item.Items
+import net.minecraft.world.item.Item
+import net.minecraft.world.item.Items
 import net.minecraft.server.MinecraftServer
-import net.minecraft.server.network.ServerPlayerEntity
-import net.minecraft.text.ClickEvent
-import net.minecraft.text.HoverEvent
-import net.minecraft.text.MutableText
-import net.minecraft.text.Text
-import net.minecraft.util.Formatting
+import net.minecraft.server.level.ServerPlayer
+import net.minecraft.network.chat.ClickEvent
+import net.minecraft.network.chat.HoverEvent
+import net.minecraft.network.chat.MutableComponent
+import net.minecraft.network.chat.Component
+import net.minecraft.ChatFormatting
 
 /**
  * Win/loss records and streaks, plus the ranked tiers (DuelRanked), `/duel stats` and `/duel top`.
@@ -44,7 +44,7 @@ object DuelStats {
     }
 
     /** One row of a leaderboard. [value] is what's shown ("Tier S", "12 wins"); [tier] is set on tier boards. */
-    class BoardEntry(val uuid: UUID, val stats: PlayerStats, val tier: Tier?, val value: Text, val progress: Int?)
+    class BoardEntry(val uuid: UUID, val stats: PlayerStats, val tier: Tier?, val value: Component, val progress: Int?)
 
     /** What one counted duel did to a player's record, for the post-match summary. */
     class Change(
@@ -120,7 +120,7 @@ object DuelStats {
             changesA = ca; changesB = cb
             DuelRanked.markPairRated(server, duel.a.uuid, duel.b.uuid)
         }
-        state(server).markDirty()
+        state(server).setDirty()
         changed()
 
         return mapOf(
@@ -152,7 +152,7 @@ object DuelStats {
                 DuelRanked.rateAgainstTeam(s, opponents, score)
             }
         }
-        state(server).markDirty()
+        state(server).setDirty()
         changed()
     }
 
@@ -168,30 +168,30 @@ object DuelStats {
         val so = statsFor(server, other.uuid, other.name)
         DuelRanked.rate(sl, so, laddersFor(duel), 0.0)
         DuelRanked.markPairRated(server, leaver, other.uuid)
-        state(server).markDirty()
+        state(server).setDirty()
         changed()
-        DuelManager.player(leaver)?.sendMessage(DuelText.error("Leaving a rated duel during the countdown counts as a rated loss."))
-        DuelManager.player(other.uuid)?.sendMessage(DuelText.info("${leaverPart.name} left during the countdown: it counts as a rated win for you."))
+        DuelManager.player(leaver)?.sendSystemMessage(DuelText.error("Leaving a rated duel during the countdown counts as a rated loss."))
+        DuelManager.player(other.uuid)?.sendSystemMessage(DuelText.info("${leaverPart.name} left during the countdown: it counts as a rated win for you."))
     }
 
     /** "Rated" or "Unrated: ..." for menus and requests, before the duel. */
-    fun ratedPreview(server: MinecraftServer, a: ServerPlayerEntity, b: ServerPlayerEntity): String =
-        DuelRanked.preUnratedReason(server, a.uuid, b.uuid, b.name.string, a.ip, b.ip)?.let { "Unrated: $it" } ?: "Rated"
+    fun ratedPreview(server: MinecraftServer, a: ServerPlayer, b: ServerPlayer): String =
+        DuelRanked.preUnratedReason(server, a.uuid, b.uuid, b.name.string, a.ipAddress, b.ipAddress)?.let { "Unrated: $it" } ?: "Rated"
 
     /** Keeps the stored name current so offline lookups by name work after a rename. */
-    fun onJoin(player: ServerPlayerEntity) {
-        val server = player.entityWorld.server ?: return
+    fun onJoin(player: ServerPlayer) {
+        val server = player.level().server ?: return
         val s = state(server).stats[player.uuid] ?: return
         if (s.name != player.name.string) {
             s.name = player.name.string
-            state(server).markDirty()
+            state(server).setDirty()
         }
     }
 
     fun names(server: MinecraftServer): List<String> = state(server).stats.values.map { it.name }
 
     private fun find(server: MinecraftServer, name: String): Pair<UUID, PlayerStats>? {
-        server.playerManager.getPlayer(name)?.let { p -> state(server).stats[p.uuid]?.let { return p.uuid to it } }
+        server.playerList.getPlayer(name)?.let { p -> state(server).stats[p.uuid]?.let { return p.uuid to it } }
         return state(server).stats.entries.filter { it.value.name.equals(name, ignoreCase = true) }
             .maxByOrNull { it.value.lastDuel }?.toPair()
     }
@@ -227,7 +227,7 @@ object DuelStats {
         return sorted.map { (u, s) ->
             val value = if (kind == BoardKind.STREAK) "${s.bestStreak} in a row" + (if (s.streak > 0) " (now ${s.streak})" else "")
                 else "${s.wins} win${if (s.wins == 1) "" else "s"}"
-            BoardEntry(u, s, null, Text.literal(value).formatted(Formatting.YELLOW), null)
+            BoardEntry(u, s, null, Component.literal(value).withStyle(ChatFormatting.YELLOW), null)
         }
     }
 
@@ -245,120 +245,120 @@ object DuelStats {
     // Summary line
 
     /** The post-match line about tiers, e.g. "Tier B · 64% to A (▲5%)", "Promoted to Tier A!", "Placement 3/5". */
-    fun summaryLine(change: Change): Text? {
-        change.unratedReason?.let { return Text.literal(" Unrated: $it").formatted(Formatting.DARK_GRAY) }
+    fun summaryLine(change: Change): Component? {
+        change.unratedReason?.let { return Component.literal(" Unrated: $it").withStyle(ChatFormatting.DARK_GRAY) }
         val c = change.overall ?: return null
-        val line = Text.literal(" ")
+        val line = Component.literal(" ")
         when {
-            c.after == null -> line.append(Text.literal("Placement ${c.games.coerceAtMost(config.placementMatches)}/${config.placementMatches}").formatted(Formatting.GRAY))
-                .append(Text.literal(" · your tier appears after ${config.placementMatches} rated duels").formatted(Formatting.DARK_GRAY))
-            c.event == DuelRanked.TierEvent.PLACED -> line.append(Text.literal("Placed in ").formatted(Formatting.YELLOW)).append(c.after.text())
-                .append(Text.literal(" 🎉").formatted(Formatting.YELLOW))
-            c.event == DuelRanked.TierEvent.PROMOTED -> line.append(Text.literal("Promoted to ").formatted(Formatting.GOLD)).append(c.after.text())
-                .append(Text.literal("! 🎉").formatted(Formatting.GOLD))
-            c.event == DuelRanked.TierEvent.DEMOTED -> line.append(Text.literal("Dropped to ").formatted(Formatting.RED)).append(c.after.text())
+            c.after == null -> line.append(Component.literal("Placement ${c.games.coerceAtMost(config.placementMatches)}/${config.placementMatches}").withStyle(ChatFormatting.GRAY))
+                .append(Component.literal(" · your tier appears after ${config.placementMatches} rated duels").withStyle(ChatFormatting.DARK_GRAY))
+            c.event == DuelRanked.TierEvent.PLACED -> line.append(Component.literal("Placed in ").withStyle(ChatFormatting.YELLOW)).append(c.after.text())
+                .append(Component.literal(" 🎉").withStyle(ChatFormatting.YELLOW))
+            c.event == DuelRanked.TierEvent.PROMOTED -> line.append(Component.literal("Promoted to ").withStyle(ChatFormatting.GOLD)).append(c.after.text())
+                .append(Component.literal("! 🎉").withStyle(ChatFormatting.GOLD))
+            c.event == DuelRanked.TierEvent.DEMOTED -> line.append(Component.literal("Dropped to ").withStyle(ChatFormatting.RED)).append(c.after.text())
             else -> {
                 line.append(c.after.text())
                 val p = c.progressAfter
                 if (p != null) {
-                    line.append(Text.literal(" · $p% to ${Tier.entries[c.after.ordinal + 1].name}").formatted(Formatting.GRAY))
+                    line.append(Component.literal(" · $p% to ${Tier.entries[c.after.ordinal + 1].name}").withStyle(ChatFormatting.GRAY))
                     val before = c.progressBefore
                     if (before != null && c.before == c.after && before != p) {
                         val d = p - before
-                        line.append(Text.literal(if (d > 0) " (▲$d%)" else " (▼${-d}%)").formatted(if (d > 0) Formatting.GREEN else Formatting.RED))
+                        line.append(Component.literal(if (d > 0) " (▲$d%)" else " (▼${-d}%)").withStyle(if (d > 0) ChatFormatting.GREEN else ChatFormatting.RED))
                     }
-                } else line.append(Text.literal(" · top tier").formatted(Formatting.GRAY))
+                } else line.append(Component.literal(" · top tier").withStyle(ChatFormatting.GRAY))
             }
         }
         return line
     }
 
     /** Server-wide news for reaching a tier in DuelConfig.broadcastTierUps (Overall ladder). */
-    fun tierUpNews(name: String, change: Change?): Text? {
+    fun tierUpNews(name: String, change: Change?): Component? {
         val c = change?.overall ?: return null
         if (c.event != DuelRanked.TierEvent.PROMOTED && c.event != DuelRanked.TierEvent.PLACED) return null
         val tier = c.after ?: return null
         if (config.broadcastTierUps.none { it.equals(tier.name, ignoreCase = true) }) return null
-        return DuelText.prefixed(Text.literal("🏆 $name reached ").formatted(Formatting.GOLD, Formatting.BOLD).append(tier.text())
-            .append(Text.literal("!").formatted(Formatting.GOLD, Formatting.BOLD)))
+        return DuelText.prefixed(Component.literal("🏆 $name reached ").withStyle(ChatFormatting.GOLD, ChatFormatting.BOLD).append(tier.text())
+            .append(Component.literal("!").withStyle(ChatFormatting.GOLD, ChatFormatting.BOLD)))
     }
 
     // /duel stats
 
-    fun showStats(viewer: ServerPlayerEntity, name: String?) {
-        val server = viewer.entityWorld.server ?: return
+    fun showStats(viewer: ServerPlayer, name: String?) {
+        val server = viewer.level().server ?: return
         val lookup = name ?: viewer.name.string
         val (uuid, s) = find(server, lookup)
-            ?: return viewer.sendMessage(DuelText.error(if (name == null) "You haven't finished a duel yet." else "$lookup hasn't finished a duel yet."))
+            ?: return viewer.sendSystemMessage(DuelText.error(if (name == null) "You haven't finished a duel yet." else "$lookup hasn't finished a duel yet."))
         val winRate = if (s.duels > 0) (s.wins * 100.0 / s.duels).roundToInt() else 0
         val favourite = s.modes.maxByOrNull { it.value }?.key?.let { WinCondition.byId(it)?.label }
 
-        fun row(vararg parts: String): Text {
-            val t = Text.literal(" ")
+        fun row(vararg parts: String): Component {
+            val t = Component.literal(" ")
             parts.toList().chunked(2).forEachIndexed { i, (label, value) ->
-                if (i > 0) t.append(Text.literal("   "))
-                t.append(Text.literal("$label ").formatted(Formatting.GRAY)).append(Text.literal(value).formatted(Formatting.WHITE))
+                if (i > 0) t.append(Component.literal("   "))
+                t.append(Component.literal("$label ").withStyle(ChatFormatting.GRAY)).append(Component.literal(value).withStyle(ChatFormatting.WHITE))
             }
             return t
         }
 
-        viewer.sendMessage(Text.literal("━━━━━━━━ ${s.name}'s duel stats ━━━━━━━━").formatted(Formatting.GOLD))
+        viewer.sendSystemMessage(Component.literal("━━━━━━━━ ${s.name}'s duel stats ━━━━━━━━").withStyle(ChatFormatting.GOLD))
         // Tiers: Overall always, other ladders once played.
         for (ladder in Ladder.entries) {
             val r = DuelRanked.peek(s, ladder)
             if (ladder != Ladder.OVERALL && (r == null || r.games == 0)) continue
-            viewer.sendMessage(tierRow(server, uuid, s, ladder))
+            viewer.sendSystemMessage(tierRow(server, uuid, s, ladder))
         }
-        viewer.sendMessage(row("Record", "${s.wins}W · ${s.losses}L · ${s.draws}D ($winRate%)", "Duels", "${s.duels}"))
-        if (s.team.duels > 0) viewer.sendMessage(row("Team duels", "${s.team.wins}W · ${s.team.losses}L · ${s.team.draws}D",
+        viewer.sendSystemMessage(row("Record", "${s.wins}W · ${s.losses}L · ${s.draws}D ($winRate%)", "Duels", "${s.duels}"))
+        if (s.team.duels > 0) viewer.sendSystemMessage(row("Team duels", "${s.team.wins}W · ${s.team.losses}L · ${s.team.draws}D",
             "Kills", "${s.team.kills}", "Deaths", "${s.team.deaths}"))
-        viewer.sendMessage(row("Win streak", if (s.streak > 0) "${s.streak} 🔥" else "0", "Best", "${s.bestStreak}"))
-        viewer.sendMessage(row("Totems popped", "${s.pops}", "Made opponents pop", "${s.popsCaused}"))
-        viewer.sendMessage(row("Hits", "%,d".format(s.hits), "Damage", "%,d ❤".format((s.damage / 2).roundToInt()),
+        viewer.sendSystemMessage(row("Win streak", if (s.streak > 0) "${s.streak} 🔥" else "0", "Best", "${s.bestStreak}"))
+        viewer.sendSystemMessage(row("Totems popped", "${s.pops}", "Made opponents pop", "${s.popsCaused}"))
+        viewer.sendSystemMessage(row("Hits", "%,d".format(s.hits), "Damage", "%,d ❤".format((s.damage / 2).roundToInt()),
             "Fight time", DuelText.formatTime((s.fightTicks.coerceAtMost(Int.MAX_VALUE.toLong())).toInt())))
-        favourite?.let { viewer.sendMessage(row("Favourite mode", it)) }
+        favourite?.let { viewer.sendSystemMessage(row("Favourite mode", it)) }
         if (uuid != viewer.uuid) {
             DuelManager.player(uuid)?.let { other ->
-                viewer.sendMessage(Text.literal(" " + ratedPreview(server, viewer, other) + " for a duel between you two.").formatted(Formatting.DARK_GRAY))
+                viewer.sendSystemMessage(Component.literal(" " + ratedPreview(server, viewer, other) + " for a duel between you two.").withStyle(ChatFormatting.DARK_GRAY))
             }
         }
-        viewer.sendMessage(Text.literal(" ")
-            .append(DuelText.button("Leaderboard", Formatting.AQUA, "/duel top", "Open the leaderboard"))
+        viewer.sendSystemMessage(Component.literal(" ")
+            .append(DuelText.button("Leaderboard", ChatFormatting.AQUA, "/duel top", "Open the leaderboard"))
             .apply {
                 if (uuid != viewer.uuid && DuelManager.player(uuid) != null) {
-                    append(Text.literal("  ")).append(DuelText.button("Challenge", Formatting.GREEN, "/duel ${s.name}", "Open the duel menu"))
+                    append(Component.literal("  ")).append(DuelText.button("Challenge", ChatFormatting.GREEN, "/duel ${s.name}", "Open the duel menu"))
                 }
             })
-        viewer.sendMessage(Text.literal("━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━").formatted(Formatting.GOLD))
+        viewer.sendSystemMessage(Component.literal("━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━").withStyle(ChatFormatting.GOLD))
     }
 
-    private fun tierRow(server: MinecraftServer, uuid: UUID, s: PlayerStats, ladder: Ladder): Text {
+    private fun tierRow(server: MinecraftServer, uuid: UUID, s: PlayerStats, ladder: Ladder): Component {
         val r = DuelRanked.peek(s, ladder)
-        val line = Text.literal(" ${ladder.label} ").formatted(Formatting.GRAY)
+        val line = Component.literal(" ${ladder.label} ").withStyle(ChatFormatting.GRAY)
         val tier = shownTier(server, uuid, s, ladder)
         if (r == null || tier == null) {
             val games = r?.games ?: 0
-            line.append(Text.literal("Unranked").formatted(Formatting.DARK_GRAY, Formatting.BOLD))
-                .append(Text.literal(" ($games/${config.placementMatches} placement duels)").formatted(Formatting.DARK_GRAY))
+            line.append(Component.literal("Unranked").withStyle(ChatFormatting.DARK_GRAY, ChatFormatting.BOLD))
+                .append(Component.literal(" ($games/${config.placementMatches} placement duels)").withStyle(ChatFormatting.DARK_GRAY))
         } else {
             line.append(tier.text())
             val kind = BoardKind.entries.first { it.ladder == ladder }
             val rank = board(server, kind).indexOfFirst { it.uuid == uuid } + 1
-            if (rank > 0) line.append(Text.literal(" #$rank").formatted(Formatting.WHITE))
+            if (rank > 0) line.append(Component.literal(" #$rank").withStyle(ChatFormatting.WHITE))
             DuelRanked.progress(r,
-                tier)?.let { line.append(Text.literal(" · $it% to ${Tier.entries[tier.ordinal + 1].name}").formatted(Formatting.GRAY)) }
-            if (DuelRanked.atRisk(r, tier)) line.append(Text.literal(" ⚠ at risk").formatted(Formatting.RED))
+                tier)?.let { line.append(Component.literal(" · $it% to ${Tier.entries[tier.ordinal + 1].name}").withStyle(ChatFormatting.GRAY)) }
+            if (DuelRanked.atRisk(r, tier)) line.append(Component.literal(" ⚠ at risk").withStyle(ChatFormatting.RED))
         }
-        Tier.byName(r?.seasonTier)?.let { line.append(Text.literal("  last season: ").formatted(Formatting.DARK_GRAY)).append(Text.literal(it.name).formatted(it.color)) }
+        Tier.byName(r?.seasonTier)?.let { line.append(Component.literal("  last season: ").withStyle(ChatFormatting.DARK_GRAY)).append(Component.literal(it.name).withStyle(it.color)) }
         return line
     }
 
     // /duel top
 
     /** `/duel top [board]`: the leaderboard menu (DuelTopMenu). */
-    fun showTop(viewer: ServerPlayerEntity, boardId: String?) {
+    fun showTop(viewer: ServerPlayer, boardId: String?) {
         val kind = if (boardId == null) BoardKind.OVERALL else BoardKind.byId(boardId)
-            ?: return viewer.sendMessage(DuelText.error("Unknown leaderboard. Use: ${BoardKind.entries.joinToString { it.id }}"))
+            ?: return viewer.sendSystemMessage(DuelText.error("Unknown leaderboard. Use: ${BoardKind.entries.joinToString { it.id }}"))
         DuelTopMenu.open(viewer, kind)
     }
 
@@ -368,21 +368,21 @@ object DuelStats {
     fun reset(server: MinecraftServer, name: String): String? {
         val (uuid, s) = find(server, name) ?: return null
         state(server).stats.remove(uuid)
-        state(server).markDirty()
+        state(server).setDirty()
         changed()
         return s.name
     }
 
     /** `/duel admin rating <player> [ladder]`: the hidden numbers. */
-    fun adminRating(admin: ServerPlayerEntity, name: String, ladderId: String?) {
-        val server = admin.entityWorld.server ?: return
-        val (_, s) = find(server, name) ?: return admin.sendMessage(DuelText.error("$name has no duel stats."))
+    fun adminRating(admin: ServerPlayer, name: String, ladderId: String?) {
+        val server = admin.level().server ?: return
+        val (_, s) = find(server, name) ?: return admin.sendSystemMessage(DuelText.error("$name has no duel stats."))
         val ladders = if (ladderId == null) Ladder.entries else listOfNotNull(Ladder.byId(ladderId)
-            ?: return admin.sendMessage(DuelText.error("Unknown ladder. Use: ${Ladder.entries.joinToString { it.id }}")))
-        admin.sendMessage(DuelText.prefixed(Text.literal("${s.name}'s hidden ratings").formatted(Formatting.GOLD, Formatting.BOLD)))
+            ?: return admin.sendSystemMessage(DuelText.error("Unknown ladder. Use: ${Ladder.entries.joinToString { it.id }}")))
+        admin.sendSystemMessage(DuelText.prefixed(Component.literal("${s.name}'s hidden ratings").withStyle(ChatFormatting.GOLD, ChatFormatting.BOLD)))
         for (ladder in ladders) {
             val r = DuelRanked.peek(s, ladder) ?: continue
-            admin.sendMessage(Text.literal("   ${ladder.label}: ").formatted(Formatting.GRAY).append(Text.literal(DuelRanked.describeRaw(r)).formatted(Formatting.WHITE)))
+            admin.sendSystemMessage(Component.literal("   ${ladder.label}: ").withStyle(ChatFormatting.GRAY).append(Component.literal(DuelRanked.describeRaw(r)).withStyle(ChatFormatting.WHITE)))
         }
     }
 }

@@ -4,8 +4,8 @@ import com.mojang.serialization.Codec
 import com.mojang.serialization.codecs.RecordCodecBuilder
 import java.util.BitSet
 import java.util.stream.LongStream
-import net.minecraft.server.world.ServerWorld
-import net.minecraft.util.math.BlockPos
+import net.minecraft.server.level.ServerLevel
+import net.minecraft.core.BlockPos
 
 /**
  * The part of the arena the fight happens in, as a set of floor columns plus a floor and ceiling height.
@@ -115,11 +115,11 @@ class FightZone(
          * Finds the fight area from the build itself: spreads through open space from the spawns, bounded by the
          * arena's walls, and picks the highest ceiling at which the space is still closed in. Returns the zone, or why not.
          */
-        fun detect(level: ServerWorld, box: BlockBox, rawSeeds: List<BlockPos>, gates: Set<Long> = emptySet()): DetectResult {
+        fun detect(level: ServerLevel, box: BlockBox, rawSeeds: List<BlockPos>, gates: Set<Long> = emptySet()): DetectResult {
             if (rawSeeds.isEmpty()) return DetectResult.Failed("Set spawn1 and spawn2 first; detection starts from them.")
             // A spawn standing on a slab or path block floors into that block; start one up instead.
             fun open(p: BlockPos) = p.asLong() in gates || open(level, p)
-            val seeds = rawSeeds.map { if (!open(it) && open(it.up())) it.up() else it }
+            val seeds = rawSeeds.map { if (!open(it) && open(it.above())) it.above() else it }
             for (s in seeds) {
                 if (!box.contains(s)) return DetectResult.Failed("Spawn at ${s.x}, ${s.y}, ${s.z} is outside the build area (pos1/pos2).")
                 if (!open(s)) return DetectResult.Failed("Spawn at ${s.x}, ${s.y}, ${s.z} is inside a block.")
@@ -157,7 +157,7 @@ class FightZone(
             return DetectResult.Found(zone, roofed = bestTop >= box.maxY)
         }
 
-        private fun open(level: ServerWorld, pos: BlockPos) = level.getBlockState(pos).getCollisionShape(level, pos).isEmpty
+        private fun open(level: ServerLevel, pos: BlockPos) = level.getBlockState(pos).getCollisionShape(level, pos).isEmpty
 
         private sealed interface Fill {
             class Closed(val columns: BitSet) : Fill
@@ -165,14 +165,14 @@ class FightZone(
         }
 
         /** 3D flood fill of open blocks (and gates) between [bottom] and [top]. Reaching the side of the build box is a leak. */
-        private fun fill(level: ServerWorld, box: BlockBox, seeds: List<BlockPos>, bottom: Int, top: Int, gates: Set<Long>): Fill {
+        private fun fill(level: ServerLevel, box: BlockBox, seeds: List<BlockPos>, bottom: Int, top: Int, gates: Set<Long>): Fill {
             val sy = top - bottom + 1
             val layer = box.sizeX * box.sizeZ
             val visited = BitSet(layer * sy)
             val columns = BitSet(layer)
             val queue = IntArrayQueue()
             fun index(x: Int, y: Int, z: Int) = (y - bottom) * layer + (z - box.minZ) * box.sizeX + (x - box.minX)
-            val pos = BlockPos.Mutable()
+            val pos = BlockPos.MutableBlockPos()
 
             for (s in seeds) {
                 val i = index(s.x, s.y, s.z)

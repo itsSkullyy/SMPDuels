@@ -4,15 +4,15 @@ import com.mojang.brigadier.tree.ArgumentCommandNode
 import com.mojang.brigadier.tree.CommandNode
 import com.mojang.brigadier.tree.RootCommandNode
 import io.netty.buffer.Unpooled
-import net.minecraft.Bootstrap
+import net.minecraft.server.Bootstrap
 import net.minecraft.SharedConstants
-import net.minecraft.command.permission.PermissionPredicate
-import net.minecraft.network.PacketByteBuf
-import net.minecraft.network.packet.s2c.play.CommandTreeS2CPacket
-import net.minecraft.registry.BuiltinRegistries
-import net.minecraft.server.command.CommandManager
-import net.minecraft.server.command.ServerCommandSource
-import net.minecraft.util.Identifier
+import net.minecraft.server.permissions.PermissionSet
+import net.minecraft.network.FriendlyByteBuf
+import net.minecraft.network.protocol.game.ClientboundCommandsPacket
+import net.minecraft.data.registries.VanillaRegistries
+import net.minecraft.commands.Commands
+import net.minecraft.commands.CommandSourceStack
+import net.minecraft.resources.Identifier
 import org.junit.jupiter.api.BeforeAll
 import org.junit.jupiter.api.Test
 
@@ -21,21 +21,21 @@ class CommandTreeTest {
     companion object {
         @JvmStatic @BeforeAll
         fun boot() {
-            SharedConstants.createGameVersion()
-            Bootstrap.initialize()
+            SharedConstants.tryDetectVersion()
+            Bootstrap.bootStrap()
             Duels.config = DuelConfig()
         }
     }
 
-    private val inspector = object : CommandTreeS2CPacket.CommandNodeInspector<ServerCommandSource> {
-        override fun getSuggestionProviderId(node: ArgumentCommandNode<ServerCommandSource, *>): Identifier? = null
-        override fun isExecutable(node: CommandNode<ServerCommandSource>) = node.command != null
-        override fun hasRequiredLevel(node: CommandNode<ServerCommandSource>) = false
+    private val inspector = object : ClientboundCommandsPacket.NodeInspector<CommandSourceStack> {
+        override fun suggestionId(node: ArgumentCommandNode<CommandSourceStack, *>): Identifier? = null
+        override fun isExecutable(node: CommandNode<CommandSourceStack>) = node.command != null
+        override fun isRestricted(node: CommandNode<CommandSourceStack>) = false
     }
 
-    // Same as CommandManager.deepCopyNodes
-    private fun copy(from: CommandNode<ServerCommandSource>, to: CommandNode<ServerCommandSource>, source: ServerCommandSource,
-                     nodes: MutableMap<CommandNode<ServerCommandSource>, CommandNode<ServerCommandSource>>) {
+    // Same as Commands.fillUsableCommands
+    private fun copy(from: CommandNode<CommandSourceStack>, to: CommandNode<CommandSourceStack>, source: CommandSourceStack,
+                     nodes: MutableMap<CommandNode<CommandSourceStack>, CommandNode<CommandSourceStack>>) {
         for (child in from.children) {
             if (!child.canUse(source)) continue
             val builder = child.createBuilder()
@@ -47,18 +47,18 @@ class CommandTreeTest {
         }
     }
 
-    private fun roundTrip(source: ServerCommandSource) {
-        val access = CommandManager.createRegistryAccess(BuiltinRegistries.createWrapperLookup())
-        val manager = CommandManager(CommandManager.RegistrationEnvironment.DEDICATED, access)
+    private fun roundTrip(source: CommandSourceStack) {
+        val access = Commands.createValidationContext(VanillaRegistries.createLookup())
+        val manager = Commands(Commands.CommandSelection.DEDICATED, access)
         DuelCommand.register(manager.dispatcher)
-        val root = RootCommandNode<ServerCommandSource>()
+        val root = RootCommandNode<CommandSourceStack>()
         copy(manager.dispatcher.root, root, source, hashMapOf(manager.dispatcher.root to root))
-        val buf = PacketByteBuf(Unpooled.buffer())
-        CommandTreeS2CPacket.CODEC.encode(buf, CommandTreeS2CPacket(root, inspector))
-        CommandTreeS2CPacket.CODEC.decode(buf)
+        val buf = FriendlyByteBuf(Unpooled.buffer())
+        ClientboundCommandsPacket.STREAM_CODEC.encode(buf, ClientboundCommandsPacket(root, inspector))
+        ClientboundCommandsPacket.STREAM_CODEC.decode(buf)
     }
 
-    @Test fun player() = roundTrip(CommandManager.createSource(PermissionPredicate.NONE))
+    @Test fun player() = roundTrip(Commands.createCompilationContext(PermissionSet.NO_PERMISSIONS))
 
-    @Test fun operator() = roundTrip(CommandManager.createSource(PermissionPredicate.ALL))
+    @Test fun operator() = roundTrip(Commands.createCompilationContext(PermissionSet.ALL_PERMISSIONS))
 }

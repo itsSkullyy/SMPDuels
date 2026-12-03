@@ -5,21 +5,22 @@ import io.github.skullyy.smpduels.model.Participant
 import io.github.skullyy.smpduels.model.WinCondition
 import io.netty.buffer.Unpooled
 import java.util.UUID
-import net.minecraft.entity.EntityType
-import net.minecraft.entity.boss.BossBar
-import net.minecraft.entity.boss.ServerBossBar
-import net.minecraft.entity.decoration.DisplayEntity
-import net.minecraft.network.PacketByteBuf
-import net.minecraft.network.packet.s2c.play.EntitiesDestroyS2CPacket
-import net.minecraft.network.packet.s2c.play.EntityPassengersSetS2CPacket
-import net.minecraft.network.packet.s2c.play.EntitySpawnS2CPacket
-import net.minecraft.network.packet.s2c.play.EntityTrackerUpdateS2CPacket
-import net.minecraft.server.network.ServerPlayerEntity
-import net.minecraft.text.MutableText
-import net.minecraft.text.Text
-import net.minecraft.util.Formatting
-import net.minecraft.util.math.AffineTransformation
-import net.minecraft.util.math.Vec3d
+import net.minecraft.world.entity.EntityType
+import net.minecraft.world.entity.EntityTypes
+import net.minecraft.world.BossEvent
+import net.minecraft.server.level.ServerBossEvent
+import net.minecraft.world.entity.Display
+import net.minecraft.network.FriendlyByteBuf
+import net.minecraft.network.protocol.game.ClientboundRemoveEntitiesPacket
+import net.minecraft.network.protocol.game.ClientboundSetPassengersPacket
+import net.minecraft.network.protocol.game.ClientboundAddEntityPacket
+import net.minecraft.network.protocol.game.ClientboundSetEntityDataPacket
+import net.minecraft.server.level.ServerPlayer
+import net.minecraft.network.chat.MutableComponent
+import net.minecraft.network.chat.Component
+import net.minecraft.ChatFormatting
+import com.mojang.math.Transformation
+import net.minecraft.world.phys.Vec3
 import org.joml.Vector3f
 
 /**
@@ -39,13 +40,13 @@ import org.joml.Vector3f
  */
 class DuelHud(private val duel: Duel) {
 
-    private inner class Label(val host: UUID, val display: DisplayEntity.TextDisplayEntity) {
+    private inner class Label(val host: UUID, val display: Display.TextDisplay) {
         /** Last text sent to each viewer. */
         val sent = HashMap<UUID, String>()
     }
 
     /** Bar showing each participant. */
-    private val bars = HashMap<UUID, ServerBossBar>()
+    private val bars = HashMap<UUID, ServerBossEvent>()
     private val labels = HashMap<UUID, Label>()
     private var ticks = 0
 
@@ -56,11 +57,11 @@ class DuelHud(private val duel: Duel) {
     private fun isWatcher(uuid: UUID) = duel.get(uuid)?.eliminated ?: true
 
     /** Who sees [target]'s bar: their opponents still fighting, plus everyone watching. */
-    private fun barViewers(target: Participant): List<ServerPlayerEntity> =
+    private fun barViewers(target: Participant): List<ServerPlayer> =
         duel.participants.filter { it.uuid != target.uuid && (it.team != target.team || it.eliminated) }.mapNotNull { player(it.uuid) } + spectators()
 
     /** Who sees [host]'s label: everyone in or watching the duel except the host. */
-    private fun labelViewers(host: UUID): List<ServerPlayerEntity> =
+    private fun labelViewers(host: UUID): List<ServerPlayer> =
         duel.participants.filter { it.uuid != host }.mapNotNull { player(it.uuid) } + spectators()
 
     fun start() {
@@ -68,13 +69,13 @@ class DuelHud(private val duel: Duel) {
         if (!DuelBans.healthShown(duel.settings)) return
         for (part in duel.participants) {
             val player = player(part.uuid) ?: continue
-            val bar = ServerBossBar(Text.empty(), BossBar.Color.GREEN, BossBar.Style.NOTCHED_10)
+            val bar = ServerBossEvent(UUID.randomUUID(), Component.empty(), BossEvent.BossBarColor.GREEN, BossEvent.BossBarOverlay.NOTCHED_10)
             bars[part.uuid] = bar
             barViewers(part).forEach(bar::addPlayer)
 
-            val display = DisplayEntity.TextDisplayEntity(EntityType.TEXT_DISPLAY, player.entityWorld)
-            display.setBillboardMode(DisplayEntity.BillboardMode.CENTER)
-            display.setTransformation(AffineTransformation(Vector3f(0f, Duels.config.healthLabelOffset, 0f), null, null, null))
+            val display = Display.TextDisplay(EntityTypes.TEXT_DISPLAY, player.level())
+            display.setBillboardConstraints(Display.BillboardConstraints.CENTER)
+            display.setTransformation(Transformation(Vector3f(0f, Duels.config.healthLabelOffset, 0f), null, null, null))
             labels[part.uuid] = Label(part.uuid, display)
         }
         for (label in labels.values) labelViewers(label.host).forEach { spawnLabel(label, it) }
@@ -96,14 +97,14 @@ class DuelHud(private val duel: Duel) {
             val health = p?.health ?: 0f
             val max = p?.maxHealth ?: 20f
             val pct = (health / max).coerceIn(0f, 1f)
-            bar.percent = pct
+            bar.progress = pct
             bar.color = when {
-                pct > 0.5f -> BossBar.Color.GREEN
-                pct > 0.25f -> BossBar.Color.YELLOW
-                else -> BossBar.Color.RED
+                pct > 0.5f -> BossEvent.BossBarColor.GREEN
+                pct > 0.25f -> BossEvent.BossBarColor.YELLOW
+                else -> BossEvent.BossBarColor.RED
             }
-            bar.name = Text.literal(part.name).formatted(Formatting.WHITE, Formatting.BOLD)
-                .append(Text.literal("   "))
+            bar.name = Component.literal(part.name).withStyle(ChatFormatting.WHITE, ChatFormatting.BOLD)
+                .append(Component.literal("   "))
                 .append(healthText(p))
                 .append(popsText(part.pops))
         }
@@ -114,34 +115,34 @@ class DuelHud(private val duel: Duel) {
             for (viewer in labelViewers(label.host)) {
                 val ally = !isWatcher(viewer.uuid) && duel.sameTeam(viewer.uuid, label.host)
                 val hidden = host.isInvisibleTo(viewer)
-                val text = if (hidden) Text.empty() else labelText(host, part, ally)
+                val text = if (hidden) Component.empty() else labelText(host, part, ally)
                 val plain = (if (hidden) "h" else if (ally) "a" else "e") + text.string
                 if (!force && label.sent[viewer.uuid] == plain) continue
                 label.sent[viewer.uuid] = plain
                 label.display.setText(text)
-                label.display.setBackground(if (hidden) 0 else DEFAULT_BACKGROUND)
-                label.display.dataTracker.changedEntries?.let { viewer.networkHandler.sendPacket(EntityTrackerUpdateS2CPacket(label.display.id, it)) }
+                label.display.setBackgroundColor(if (hidden) 0 else DEFAULT_BACKGROUND)
+                label.display.entityData.nonDefaultValues?.let { viewer.connection.send(ClientboundSetEntityDataPacket(label.display.id, it)) }
             }
         }
     }
 
     fun stop() {
-        bars.values.forEach(ServerBossBar::clearPlayers)
+        bars.values.forEach(ServerBossEvent::removeAllPlayers)
         bars.clear()
         val ids = labels.values.map { it.display.id }.toIntArray()
         if (ids.isNotEmpty()) {
-            val packet = EntitiesDestroyS2CPacket(*ids)
-            (duel.participants.mapNotNull { player(it.uuid) } + spectators()).forEach { it.networkHandler.sendPacket(packet) }
+            val packet = ClientboundRemoveEntitiesPacket(*ids)
+            (duel.participants.mapNotNull { player(it.uuid) } + spectators()).forEach { it.connection.send(packet) }
         }
         labels.clear()
     }
 
     /** Team duels: [victim] is out. Their bar and label go away, and they now see every bar like a spectator. */
     fun onEliminated(victim: Participant) {
-        bars.remove(victim.uuid)?.clearPlayers()
+        bars.remove(victim.uuid)?.removeAllPlayers()
         labels.remove(victim.uuid)?.let { label ->
-            val packet = EntitiesDestroyS2CPacket(label.display.id)
-            (duel.participants.mapNotNull { player(it.uuid) } + spectators()).forEach { it.networkHandler.sendPacket(packet) }
+            val packet = ClientboundRemoveEntitiesPacket(label.display.id)
+            (duel.participants.mapNotNull { player(it.uuid) } + spectators()).forEach { it.connection.send(packet) }
         }
         val p = player(victim.uuid) ?: return
         bars.values.forEach { it.addPlayer(p) }
@@ -150,7 +151,7 @@ class DuelHud(private val duel: Duel) {
     }
 
     /** A spectator joined: show them every bar and label. */
-    fun addSpectator(player: ServerPlayerEntity) {
+    fun addSpectator(player: ServerPlayer) {
         bars.values.forEach { it.addPlayer(player) }
         for (label in labels.values) {
             label.sent.remove(player.uuid)
@@ -160,63 +161,63 @@ class DuelHud(private val duel: Duel) {
     }
 
     /** A spectator left: take the bars and labels away again. */
-    fun removeSpectator(player: ServerPlayerEntity) {
+    fun removeSpectator(player: ServerPlayer) {
         bars.values.forEach { it.removePlayer(player) }
         val ids = labels.values.map { it.display.id }.toIntArray()
-        if (ids.isNotEmpty()) player.networkHandler.sendPacket(EntitiesDestroyS2CPacket(*ids))
+        if (ids.isNotEmpty()) player.connection.send(ClientboundRemoveEntitiesPacket(*ids))
         labels.values.forEach { it.sent.remove(player.uuid) }
     }
 
     /** A player left mid-duel: drop their HUD so packets don't go to a closed connection. */
-    fun removeViewer(player: ServerPlayerEntity) {
+    fun removeViewer(player: ServerPlayer) {
         bars.values.forEach { it.removePlayer(player) }
         labels.values.forEach { it.sent.remove(player.uuid) }
     }
 
-    private fun spawnLabel(label: Label, viewer: ServerPlayerEntity) {
+    private fun spawnLabel(label: Label, viewer: ServerPlayer) {
         val host = player(label.host) ?: return
         val d = label.display
-        val pos: Vec3d = host.entityPos.add(0.0, host.height.toDouble(), 0.0)
-        d.setPosition(pos.x, pos.y, pos.z)
-        viewer.networkHandler.sendPacket(EntitySpawnS2CPacket(d.id, d.uuid, pos.x, pos.y, pos.z, 0f, 0f, EntityType.TEXT_DISPLAY, 0, Vec3d.ZERO, 0.0))
-        d.dataTracker.changedEntries?.let { viewer.networkHandler.sendPacket(EntityTrackerUpdateS2CPacket(d.id, it)) }
+        val pos: Vec3 = host.position().add(0.0, host.bbHeight.toDouble(), 0.0)
+        d.setPos(pos.x, pos.y, pos.z)
+        viewer.connection.send(ClientboundAddEntityPacket(d.id, d.uuid, pos.x, pos.y, pos.z, 0f, 0f, EntityTypes.TEXT_DISPLAY, 0, Vec3.ZERO, 0.0))
+        d.entityData.nonDefaultValues?.let { viewer.connection.send(ClientboundSetEntityDataPacket(d.id, it)) }
         sendMount(label, viewer)
     }
 
-    private fun sendMount(label: Label, viewer: ServerPlayerEntity) {
+    private fun sendMount(label: Label, viewer: ServerPlayer) {
         val host = player(label.host) ?: return
-        viewer.networkHandler.sendPacket(passengersPacket(host.id, label.display.id))
+        viewer.connection.send(passengersPacket(host.id, label.display.id))
     }
 
-    private fun labelText(player: ServerPlayerEntity, part: Participant, ally: Boolean): MutableText =
-        Text.empty().append(player.displayName ?: Text.literal(part.name)).append(Text.literal("\n"))
-            .append(healthText(player, if (ally) Formatting.GREEN else Formatting.RED).append(popsText(part.pops)))
+    private fun labelText(player: ServerPlayer, part: Participant, ally: Boolean): MutableComponent =
+        Component.empty().append(player.displayName ?: Component.literal(part.name)).append(Component.literal("\n"))
+            .append(healthText(player, if (ally) ChatFormatting.GREEN else ChatFormatting.RED).append(popsText(part.pops)))
 
-    private fun healthText(player: ServerPlayerEntity?, color: Formatting = Formatting.RED): MutableText {
+    private fun healthText(player: ServerPlayer?, color: ChatFormatting = ChatFormatting.RED): MutableComponent {
         val health = player?.health ?: 0f
-        val text = Text.literal("❤ ${DuelText.hearts(health)}").formatted(color)
+        val text = Component.literal("❤ ${DuelText.hearts(health)}").withStyle(color)
         val absorption = player?.absorptionAmount ?: 0f
-        if (absorption > 0f) text.append(Text.literal(" +${DuelText.hearts(absorption)}").formatted(Formatting.GOLD))
+        if (absorption > 0f) text.append(Component.literal(" +${DuelText.hearts(absorption)}").withStyle(ChatFormatting.GOLD))
         return text
     }
 
-    private fun popsText(pops: Int): MutableText {
+    private fun popsText(pops: Int): MutableComponent {
         val limit = duel.settings.winCondition.popLimit
-        if (pops == 0 && limit == 0 && duel.settings.winCondition == WinCondition.DEATH) return Text.empty()
+        if (pops == 0 && limit == 0 && duel.settings.winCondition == WinCondition.DEATH) return Component.empty()
         val count = if (limit > 0) "$pops/$limit" else "$pops"
-        return Text.literal("  ☠ $count").formatted(Formatting.YELLOW)
+        return Component.literal("  ☠ $count").withStyle(ChatFormatting.YELLOW)
     }
 
     companion object {
         /** The text display's default background (the same dark box as a nametag). */
         private const val DEFAULT_BACKGROUND = 0x40000000
 
-        /** EntityPassengersSetS2CPacket only has a constructor taking a real entity, so build it through its codec. */
-        private fun passengersPacket(vehicleId: Int, vararg passengerIds: Int): EntityPassengersSetS2CPacket {
-            val buf = PacketByteBuf(Unpooled.buffer())
+        /** ClientboundSetPassengersPacket only has a constructor taking a real entity, so build it through its codec. */
+        private fun passengersPacket(vehicleId: Int, vararg passengerIds: Int): ClientboundSetPassengersPacket {
+            val buf = FriendlyByteBuf(Unpooled.buffer())
             buf.writeVarInt(vehicleId)
-            buf.writeIntArray(passengerIds)
-            return EntityPassengersSetS2CPacket.CODEC.decode(buf)
+            buf.writeVarIntArray(passengerIds)
+            return ClientboundSetPassengersPacket.STREAM_CODEC.decode(buf)
         }
     }
 }

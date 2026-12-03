@@ -1,15 +1,15 @@
 package io.github.skullyy.smpduels.mixin
 
-import net.minecraft.component.type.ProfileComponent
-import net.minecraft.entity.decoration.MannequinEntity
+import net.minecraft.world.item.component.ResolvableProfile
+import net.minecraft.world.entity.decoration.Mannequin
 import org.spongepowered.asm.mixin.Mixin
 import org.spongepowered.asm.mixin.gen.Invoker
 
 /** The mannequin's setters are private; placed leaderboards use them to dress the top-3 statues (packet-only). */
-@Mixin(MannequinEntity::class)
+@Mixin(Mannequin::class)
 interface MannequinAccessor {
-    @Invoker("setMannequinProfile")
-    fun smpduelsSetProfile(profile: ProfileComponent)
+    @Invoker("setProfile")
+    fun smpduelsSetProfile(profile: ResolvableProfile)
 
     @Invoker("setHideDescription")
     fun smpduelsSetHideDescription(hide: Boolean)
