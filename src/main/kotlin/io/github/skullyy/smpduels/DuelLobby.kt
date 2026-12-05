@@ -690,7 +690,12 @@ class DuelLobby(val matchup: Matchup, private val server: MinecraftServer, creat
 
     private fun mainGui(viewer: ServerPlayer, type: MenuType<*>, title: String): SimpleGui {
         val gui = object : SimpleGui(type, viewer, false) {
-            override fun onPlayerClose(success: Boolean) {
+            // SGUI 2 splits closing in two: the player closed it, or something else did (death, another menu). Both
+            // count, like the single onClose before.
+            override fun onPlayerClose(success: Boolean) = closed()
+            override fun onManualClose() = closed()
+
+            private fun closed() {
                 if (closingOnPurpose || viewer.uuid in inSubMenu) return
                 DuelManager.cancelLobby(this@DuelLobby, "${viewer.name.string} closed the menu", blame = listOf(viewer.uuid))
             }

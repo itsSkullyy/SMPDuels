@@ -31,6 +31,7 @@ import net.minecraft.resources.ResourceKey
 import net.minecraft.tags.BiomeTags
 import net.minecraft.tags.BlockTags
 import net.minecraft.tags.FluidTags
+import net.minecraft.world.level.chunk.LevelChunk
 import net.minecraft.server.MinecraftServer
 import net.minecraft.server.level.ServerPlayer
 import net.minecraft.server.level.TicketType
@@ -413,6 +414,31 @@ object WildManager {
             val chunk = level.chunkSource.getChunkNow(chx, chz) ?: return true
             for ((pos, be) in chunk.blockEntities) {
                 if (pos.y in minY..maxY && abs(pos.x - cx) <= reach && abs(pos.z - cz) <= reach && isPlayerish(be)) return true
+            }
+            if (hasBed(chunk, cx, cz, reach, minY, maxY)) return true
+        }
+        return false
+    }
+
+    /**
+     * Beds have had no block entity since 26.1, so they're found by block. Only chunk sections whose palette has a bed
+     * are looked at block by block, which is almost none.
+     */
+    private fun hasBed(chunk: LevelChunk, cx: Int, cz: Int, reach: Int, minY: Int, maxY: Int): Boolean {
+        val baseX = chunk.pos.minBlockX
+        val baseZ = chunk.pos.minBlockZ
+        chunk.sections.forEachIndexed { i, section ->
+            val sectionY = chunk.getSectionYFromSectionIndex(i) shl 4
+            if (sectionY + 15 < minY || sectionY > maxY) return@forEachIndexed
+            if (section.hasOnlyAir() || !section.maybeHas { it.`is`(BlockTags.BEDS) }) return@forEachIndexed
+            for (y in 0..15) {
+                if (sectionY + y !in minY..maxY) continue
+                for (z in 0..15) {
+                    if (abs(baseZ + z - cz) > reach) continue
+                    for (x in 0..15) {
+                        if (abs(baseX + x - cx) <= reach && section.getBlockState(x, y, z).`is`(BlockTags.BEDS)) return true
+                    }
+                }
             }
         }
         return false
