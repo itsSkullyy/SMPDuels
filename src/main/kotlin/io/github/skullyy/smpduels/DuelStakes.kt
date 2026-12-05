@@ -37,7 +37,9 @@ object DuelStakes {
         if (real.isEmpty()) return 0
         val player = server.playerManager.getPlayer(uuid)
         val leftover = ArrayList<ItemStack>()
-        if (player != null && !player.isDisconnected) {
+        // Wearing a kit (their own items are in the kit stash): the inventory is wiped when the match ends, so anything
+        // given now would be lost. It all waits in spoils instead.
+        if (player != null && !player.isDisconnected && !KitManager.hasStash(uuid)) {
             for (stack in real) {
                 val copy = stack.copy()
                 player.inventory.insertStack(copy)
@@ -202,6 +204,11 @@ object DuelStakes {
         val st = state(server)
         val list = st.spoils[player.uuid] ?: return
         if (index !in list.indices) return
+        // Wearing a kit: it would land in the kit inventory and be wiped with it when the match ends.
+        if (KitManager.hasStash(player.uuid)) {
+            if (!quiet) player.sendMessage(DuelText.error("You can't take spoils while wearing a kit."))
+            return
+        }
         val stack = list[index]
         val copy = stack.copy()
         player.inventory.insertStack(copy)
